@@ -40,13 +40,20 @@ if(NOT _had_deal_ii)
       # additional documentation.
       DEAL_II_WITH_MAGIC_ENUM
       DEAL_II_WITH_MPI
-      DEAL_II_WITH_P4EST
       DEAL_II_WITH_TRILINOS)
     message(STATUS "Checking required ${_feat}: " ${${_feat}})
     if(NOT DEFINED ${_feat} OR NOT ${${_feat}})
       list(APPEND _missing_deal_ii_features ${_feat})
     endif()
   endforeach()
+
+  # parallel::distributed::Triangulation needs a forest backend: p4est, or
+  # t8code (which also supports simplices and adaptive refinement of them).
+  message(STATUS "Checking required DEAL_II_WITH_P4EST or DEAL_II_WITH_T8CODE: "
+    "${DEAL_II_WITH_P4EST} / ${DEAL_II_WITH_T8CODE}")
+  if(NOT DEAL_II_WITH_P4EST AND NOT DEAL_II_WITH_T8CODE)
+    list(APPEND _missing_deal_ii_features "DEAL_II_WITH_P4EST or DEAL_II_WITH_T8CODE")
+  endif()
 
   # magic_enum is also required, but it is checked separately below.
   message(STATUS "Checking required DEAL_II_WITH_MAGIC_ENUM: "
