@@ -17,6 +17,8 @@
 #include <deal.II/base/mpi.h>
 #include <deal.II/base/types.h>
 
+#include <deal.II/distributed/fully_distributed_tria.h>
+
 #include <deal.II/grid/grid_generator.h>
 #include <deal.II/grid/grid_in.h>
 #include <deal.II/grid/grid_tools.h>
@@ -28,6 +30,22 @@
 #include <numbers>
 #include <string>
 
+
+/**
+ * @brief Whether a triangulation is a parallel::fullydistributed::Triangulation,
+ * which is built from a description of the partitioned mesh instead of a
+ * coarse mesh. Lethe uses it for simplex meshes unless deal.II was built with
+ * t8code, whose parallel::distributed::Triangulation supports simplices.
+ */
+template <int dim, int spacedim>
+static bool
+is_fully_distributed_triangulation(
+  const Triangulation<dim, spacedim> &triangulation)
+{
+  return dynamic_cast<
+           const parallel::fullydistributed::Triangulation<dim, spacedim> *>(
+           &triangulation) != nullptr;
+}
 
 /**
  * @brief Warn when a mesh scaling factor is applied to a grid which carries curved manifolds.
@@ -110,7 +128,13 @@ attach_grid_to_triangulation(
                         "gmsh mesh file given by 'subsection mesh' - "
                         "'set file name'");
 
-      if (mesh_parameters.simplex)
+      // A parallel::fullydistributed::Triangulation is built from a
+      // description of the partitioned mesh. Every other triangulation, in
+      // particular a parallel::distributed::Triangulation with the t8code
+      // backend, reads the coarse mesh directly (it is replicated on every
+      // process), like a quad/hex mesh.
+      if (mesh_parameters.simplex &&
+          is_fully_distributed_triangulation(triangulation))
         {
           auto        comm      = triangulation.get_mpi_communicator();
           std::string file_name = mesh_parameters.file_name;
@@ -194,20 +218,32 @@ attach_grid_to_triangulation(
           GridGenerator::convert_hypercube_to_simplex_mesh(
             flat_temp_quad_triangulation, temporary_tri_triangulation);
 
-          GridTools::partition_triangulation_zorder(
-            Utilities::MPI::n_mpi_processes(
-              triangulation.get_mpi_communicator()),
-            temporary_tri_triangulation);
-          GridTools::partition_multigrid_levels(temporary_tri_triangulation);
+          if (is_fully_distributed_triangulation(triangulation))
+            {
+              GridTools::partition_triangulation_zorder(
+                Utilities::MPI::n_mpi_processes(
+                  triangulation.get_mpi_communicator()),
+                temporary_tri_triangulation);
+              GridTools::partition_multigrid_levels(
+                temporary_tri_triangulation);
 
-          // extract relevant information from distributed triangulation
-          auto construction_data = TriangulationDescription::Utilities::
-            create_description_from_triangulation(
-              temporary_tri_triangulation,
-              triangulation.get_mpi_communicator(),
-              TriangulationDescription::Settings::
-                construct_multigrid_hierarchy);
-          triangulation.create_triangulation(construction_data);
+              // extract relevant information from distributed triangulation
+              auto construction_data = TriangulationDescription::Utilities::
+                create_description_from_triangulation(
+                  temporary_tri_triangulation,
+                  triangulation.get_mpi_communicator(),
+                  TriangulationDescription::Settings::
+                    construct_multigrid_hierarchy);
+              triangulation.create_triangulation(construction_data);
+            }
+          else
+            {
+              // The simplex mesh becomes the coarse mesh of the
+              // triangulation; flatten_triangulation keeps the boundary and
+              // manifold ids.
+              GridGenerator::flatten_triangulation(temporary_tri_triangulation,
+                                                   triangulation);
+            }
         }
       else
         {
@@ -411,10 +447,14 @@ apply_initial_refinement(
   const bool                                             restart,
   parallel::DistributedTriangulationBase<dim, spacedim> &triangulation)
 {
-  // Refinement of simplex meshes isn't possible yet. For dealii simplex meshes,
-  // the initial refinement was already applied to the quad/hex mesh from which
-  // the simplex mesh was generated, within attach_grid_to_triangulation.
-  if (mesh_parameters.simplex)
+  // For dealii simplex meshes, the initial refinement was already applied to
+  // the quad/hex mesh from which the simplex mesh was generated, within
+  // attach_grid_to_triangulation. A parallel::fullydistributed::Triangulation
+  // cannot be refined; other simplex meshes (gmsh on a
+  // parallel::distributed::Triangulation with t8code) are refined below.
+  if (mesh_parameters.simplex &&
+      (mesh_parameters.type == Parameters::Mesh<dim, spacedim>::Type::dealii ||
+       is_fully_distributed_triangulation(triangulation)))
     return;
 
   // On a restart, the triangulation is subsequently replaced by the one stored

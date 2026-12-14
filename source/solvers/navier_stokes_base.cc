@@ -88,9 +88,27 @@ NavierStokesBase<dim, VectorType, DofsType>::NavierStokesBase(
         std::make_shared<QGaussSimplex<dim>>(number_quadrature_points);
       face_quadrature =
         std::make_shared<QGaussSimplex<dim - 1>>(number_quadrature_points);
+#ifdef DEAL_II_WITH_T8CODE
+      // With t8code as the forest backend, parallel::distributed::Triangulation
+      // supports simplices, including their adaptive refinement. The coarse
+      // mesh is replicated on every process, as for quad/hex meshes.
+      AssertThrow(
+        !p_nsparam.restart_parameters.checkpoint &&
+          !p_nsparam.restart_parameters.restart,
+        ExcMessage(
+          "Checkpointing and restarting are not supported yet for simplex "
+          "meshes on a parallel::distributed::Triangulation with the t8code "
+          "backend. Set 'checkpoint' and 'restart' to false in the "
+          "'restart' subsection."));
+      triangulation =
+        std::make_shared<parallel::distributed::Triangulation<dim>>(
+          this->mpi_communicator,
+          Triangulation<dim>::limit_level_difference_at_vertices);
+#else
       triangulation =
         std::make_shared<parallel::fullydistributed::Triangulation<dim>>(
           this->mpi_communicator);
+#endif
       dof_handler = std::make_shared<DoFHandler<dim>>(*this->triangulation);
     }
   else
@@ -1199,9 +1217,10 @@ NavierStokesBase<dim, VectorType, DofsType>::refine_mesh_uniform()
   if (this->triangulation->n_global_levels() >
       this->simulation_parameters.mesh_adaptation.maximum_refinement_level)
     return;
-  AssertThrow(this->triangulation->all_reference_cells_are_hyper_cube(),
-              ExcMessage("Uniform refinement is not supported for "
-                         "simplex meshes."));
+  AssertThrow(dynamic_cast<parallel::fullydistributed::Triangulation<dim> *>(
+                this->triangulation.get()) == nullptr,
+              ExcMessage("Uniform refinement of simplex meshes requires "
+                         "deal.II with t8code (DEAL_II_WITH_T8CODE)."));
   TimerOutput::Scope t(this->computing_timer, "Refine");
 
   // If mortar is enabled, connect mortar cell weight signals for load balancing
