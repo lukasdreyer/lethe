@@ -89,10 +89,6 @@ NavierStokesBase<dim, VectorType, DofsType>::NavierStokesBase(
           !p_nsparam.fem_parameters.enable_bubble_function_pressure,
         ExcMessage(
           "Bubble enrichment functions are not compatible with hybrid meshes."));
-      AssertThrow(!p_nsparam.restart_parameters.checkpoint &&
-                    !p_nsparam.restart_parameters.restart,
-                  ExcMessage("Checkpointing and restarting are not supported "
-                             "yet for hybrid meshes."));
       AssertThrow(!p_nsparam.mortar_parameters.enable,
                   ExcMessage(
                     "The mortar method is not supported for hybrid meshes."));
