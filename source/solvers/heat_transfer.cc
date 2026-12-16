@@ -1671,6 +1671,10 @@ HeatTransfer<dim>::setup_dofs()
                                              locally_owned_dofs,
                                              mpi_communicator,
                                              locally_relevant_dofs);
+  // Clear the preconditioners before the matrix they are associated with
+  // is reinitialized: destroying them afterwards accesses freed data
+  ilu_preconditioner.reset();
+  amg_preconditioner.reset();
   system_matrix.reinit(locally_owned_dofs,
                        locally_owned_dofs,
                        dsp,
