@@ -4,6 +4,7 @@
 #define lethe_tracer_h
 
 #include <core/bdf.h>
+#include <core/hybrid_mesh.h>
 #include <core/mortar_coupling_manager.h>
 #include <core/simulation_control.h>
 #include <core/vector.h>
@@ -23,6 +24,7 @@
 #include <deal.II/distributed/tria_base.h>
 
 #include <deal.II/fe/fe_q.h>
+#include <deal.II/fe/fe_values.h>
 #include <deal.II/fe/fe_simplex_p.h>
 #include <deal.II/fe/mapping_fe.h>
 #include <deal.II/fe/mapping_q.h>
@@ -76,7 +78,37 @@ public:
     this->pcout << std::setprecision(simulation_control->get_log_precision())
                 << std::scientific;
 
-    if (simulation_parameters.mesh.simplex)
+    hybrid = simulation_parameters.mesh.hybrid;
+    if (hybrid)
+      {
+        // A mesh that mixes cell types: one finite element, mapping and
+        // quadrature per cell type, in hp collections with the same indices as
+        // those of the fluid dynamics (HybridMesh::fe_index_of())
+        AssertThrow(
+          !simulation_parameters.fem_parameters.tracer_uses_dg,
+          ExcMessage(
+            "The DG formulation of the tracer is not available on hybrid "
+            "meshes yet."));
+        AssertThrow(
+          !simulation_parameters.post_processing.calculate_tracer_flow_rate,
+          ExcMessage("The tracer flow rate is not available on hybrid meshes "
+                     "yet."));
+
+        const unsigned int degree =
+          simulation_parameters.fem_parameters.tracer_degree;
+        hybrid_collections =
+          HybridMesh::ScalarCollections<dim>(degree, degree + 1);
+
+        // The objects of the first cell type (the hypercube), for code that
+        // does not use the collections
+        fe              = hybrid_collections.fe[0].clone();
+        mapping         = std::make_shared<MappingFE<dim>>(*fe);
+        cell_quadrature = std::make_shared<Quadrature<dim>>(
+          hybrid_collections.cell_quadrature[0]);
+        face_quadrature = std::make_shared<Quadrature<dim - 1>>(
+          hybrid_collections.face_quadrature_collections[0][0]);
+      }
+    else if (simulation_parameters.mesh.simplex)
       {
         // for simplex meshes
         fe = std::make_shared<FE_SimplexP<dim>>(
@@ -374,8 +406,7 @@ public:
   {
     return simulation_parameters.linear_solver.at(PhysicsID::tracer)
                .rescale_residual_by_volume ?
-             std::sqrt(
-               GridTools::volume(*this->triangulation, *this->mapping)) :
+             std::sqrt(volume()) :
              1.;
   }
 
@@ -704,6 +735,41 @@ private:
   std::shared_ptr<Mapping<dim>>        mapping;
   std::shared_ptr<Quadrature<dim>>     cell_quadrature;
   std::shared_ptr<Quadrature<dim - 1>> face_quadrature;
+
+  // Whether the mesh is hybrid (mixes cell types), and then the finite
+  // element, mapping and quadratures of each cell type. fe, mapping,
+  // cell_quadrature and face_quadrature are those of the first cell type.
+  bool                                hybrid;
+  HybridMesh::ScalarCollections<dim> hybrid_collections;
+
+  /**
+   * @brief Returns the mapping as an hp collection: the mapping of each cell
+   * type on a hybrid mesh, otherwise the mapping of get_mapping() alone.
+   */
+  hp::MappingCollection<dim>
+  get_mapping_collection()
+  {
+    if (hybrid)
+      return hybrid_collections.mapping;
+    return hp::MappingCollection<dim>(*get_mapping());
+  }
+
+  /**
+   * @brief Volume of the triangulation. On a hybrid mesh, it is integrated
+   * with the mapping and quadrature of each cell type (GridTools::volume()
+   * takes a single mapping), which requires the DoFs to be distributed.
+   */
+  double
+  volume() const;
+
+  /**
+   * @brief Adds the constraints of a Dirichlet boundary condition. On a
+   * hybrid mesh, the mapping of each cell type is used.
+   */
+  void
+  add_dirichlet_constraints(const types::boundary_id   id,
+                            const Function<dim>       &function,
+                            AffineConstraints<double> &constraints);
 
   // Mortar coupling manager and operator
   std::shared_ptr<MortarManagerBase<dim>>        mortar_manager;

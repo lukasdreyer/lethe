@@ -110,14 +110,25 @@ Tracer<dim>::assemble_system_matrix_cg()
   const DoFHandler<dim> &dof_handler_fluid =
     multiphysics->get_dof_handler(PhysicsID::fluid_dynamics);
 
-  auto scratch_data = TracerScratchData<dim>(
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->face_quadrature,
-    *this->get_mapping(),
-    dof_handler_fluid.get_fe(),
-    /*uses_dg = */ false);
+  // On a hybrid mesh, the finite elements, quadratures and mappings of each
+  // cell type; the fluid dynamics DoFHandler has the same FE indices
+  auto scratch_data =
+    hybrid ? TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               hybrid_collections.fe,
+               hybrid_collections.cell_quadrature,
+               hybrid_collections.face_quadrature_collections,
+               hybrid_collections.mapping,
+               dof_handler_fluid.get_fe_collection(),
+               /*uses_dg = */ false) :
+             TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               *this->fe,
+               *this->cell_quadrature,
+               *this->face_quadrature,
+               *this->get_mapping(),
+               dof_handler_fluid.get_fe(),
+               /*uses_dg = */ false);
 
   WorkStream::run(this->dof_handler->begin_active(),
                   this->dof_handler->end(),
@@ -364,6 +375,8 @@ Tracer<dim>::assemble_local_system_matrix(
                                this->simulation_control->get_current_time());
 
   scratch_data.calculate_physical_properties();
+  // On a hybrid mesh, the size of the local system changes with the cell type
+  copy_data.resize(scratch_data.n_dofs, scratch_data.n_q_points);
   copy_data.reset();
 
   for (auto &assembler : this->assemblers)
@@ -419,14 +432,25 @@ Tracer<dim>::assemble_system_rhs_cg()
   const DoFHandler<dim> &dof_handler_fluid =
     multiphysics->get_dof_handler(PhysicsID::fluid_dynamics);
 
-  auto scratch_data = TracerScratchData<dim>(
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->face_quadrature,
-    *this->get_mapping(),
-    dof_handler_fluid.get_fe(),
-    /*uses_dg = */ false);
+  // On a hybrid mesh, the finite elements, quadratures and mappings of each
+  // cell type; the fluid dynamics DoFHandler has the same FE indices
+  auto scratch_data =
+    hybrid ? TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               hybrid_collections.fe,
+               hybrid_collections.cell_quadrature,
+               hybrid_collections.face_quadrature_collections,
+               hybrid_collections.mapping,
+               dof_handler_fluid.get_fe_collection(),
+               /*uses_dg = */ false) :
+             TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               *this->fe,
+               *this->cell_quadrature,
+               *this->face_quadrature,
+               *this->get_mapping(),
+               dof_handler_fluid.get_fe(),
+               /*uses_dg = */ false);
 
   WorkStream::run(this->dof_handler->begin_active(),
                   this->dof_handler->end(),
@@ -673,6 +697,8 @@ Tracer<dim>::assemble_local_system_rhs(
                                this->simulation_control->get_current_time());
 
   scratch_data.calculate_physical_properties();
+  // On a hybrid mesh, the size of the local system changes with the cell type
+  copy_data.resize(scratch_data.n_dofs, scratch_data.n_q_points);
   copy_data.reset();
 
   for (auto &assembler : this->assemblers)
@@ -721,16 +747,21 @@ Tracer<dim>::calculate_L2_error()
 {
   auto mpi_communicator = triangulation->get_mpi_communicator();
 
-  FEValues<dim> fe_values(*this->get_mapping(),
-                          *fe,
-                          *cell_quadrature,
-                          update_values | update_gradients |
-                            update_quadrature_points | update_JxW_values);
+  // One FEValues object per cell type on a hybrid mesh
+  const hp::MappingCollection<dim> mapping_collection =
+    get_mapping_collection();
+  const hp::QCollection<dim> quadrature_collection =
+    hybrid ? hybrid_collections.cell_quadrature :
+             hp::QCollection<dim>(*cell_quadrature);
+  hp::FEValues<dim> hp_fe_values(mapping_collection,
+                                 dof_handler->get_fe_collection(),
+                                 quadrature_collection,
+                                 update_values | update_gradients |
+                                   update_quadrature_points |
+                                   update_JxW_values);
 
-  const unsigned int n_q_points = cell_quadrature->size();
-
-  std::vector<double> q_exact_solution(n_q_points);
-  std::vector<double> q_scalar_values(n_q_points);
+  std::vector<double> q_exact_solution;
+  std::vector<double> q_scalar_values;
 
   auto &exact_solution = simulation_parameters.analytical_solution->tracer;
   exact_solution.set_time(simulation_control->get_current_time());
@@ -741,7 +772,11 @@ Tracer<dim>::calculate_L2_error()
     {
       if (cell->is_locally_owned())
         {
-          fe_values.reinit(cell);
+          hp_fe_values.reinit(cell);
+          const FEValues<dim> &fe_values = hp_fe_values.get_present_fe_values();
+          const unsigned int   n_q_points = fe_values.n_quadrature_points;
+          q_exact_solution.resize(n_q_points);
+          q_scalar_values.resize(n_q_points);
           fe_values.get_function_values(*present_solution, q_scalar_values);
 
           // Get the exact solution at all gauss points
@@ -890,14 +925,20 @@ Tracer<dim>::calculate_tracer_statistics()
 {
   auto mpi_communicator = triangulation->get_mpi_communicator();
 
-  FEValues<dim> fe_values(*this->get_mapping(),
-                          *fe,
-                          *cell_quadrature,
-                          update_values | update_gradients |
-                            update_quadrature_points | update_JxW_values);
+  // One FEValues object per cell type on a hybrid mesh
+  const hp::MappingCollection<dim> mapping_collection =
+    get_mapping_collection();
+  const hp::QCollection<dim> quadrature_collection =
+    hybrid ? hybrid_collections.cell_quadrature :
+             hp::QCollection<dim>(*cell_quadrature);
+  hp::FEValues<dim> hp_fe_values(mapping_collection,
+                                 dof_handler->get_fe_collection(),
+                                 quadrature_collection,
+                                 update_values | update_gradients |
+                                   update_quadrature_points |
+                                   update_JxW_values);
 
-  const unsigned int  n_q_points = cell_quadrature->size();
-  std::vector<double> q_tracer_values(n_q_points);
+  std::vector<double> q_tracer_values;
 
   double volume_integral  = 0;
   double max_tracer_value = std::numeric_limits<double>::lowest();
@@ -907,7 +948,10 @@ Tracer<dim>::calculate_tracer_statistics()
     {
       if (cell->is_locally_owned())
         {
-          fe_values.reinit(cell);
+          hp_fe_values.reinit(cell);
+          const FEValues<dim> &fe_values = hp_fe_values.get_present_fe_values();
+          const unsigned int   n_q_points = fe_values.n_quadrature_points;
+          q_tracer_values.resize(n_q_points);
           fe_values.get_function_values(*present_solution, q_tracer_values);
 
           for (unsigned int q = 0; q < n_q_points; q++)
@@ -922,8 +966,7 @@ Tracer<dim>::calculate_tracer_statistics()
   min_tracer_value = Utilities::MPI::min(min_tracer_value, mpi_communicator);
 
   volume_integral = Utilities::MPI::sum(volume_integral, mpi_communicator);
-  double global_volume =
-    GridTools::volume(*triangulation, *this->get_mapping());
+  double global_volume  = volume();
   double tracer_average = volume_integral / global_volume;
 
   double variance_integral = 0;
@@ -932,7 +975,10 @@ Tracer<dim>::calculate_tracer_statistics()
     {
       if (cell->is_locally_owned())
         {
-          fe_values.reinit(cell);
+          hp_fe_values.reinit(cell);
+          const FEValues<dim> &fe_values = hp_fe_values.get_present_fe_values();
+          const unsigned int   n_q_points = fe_values.n_quadrature_points;
+          q_tracer_values.resize(n_q_points);
           fe_values.get_function_values(*present_solution, q_tracer_values);
 
           for (unsigned int q = 0; q < n_q_points; q++)
@@ -1297,12 +1343,59 @@ Tracer<dim>::read_checkpoint(const std::string &checkpoint_slot_label)
 
 
 template <int dim>
+double
+Tracer<dim>::volume() const
+{
+  if (!hybrid)
+    return GridTools::volume(*this->triangulation, *this->mapping);
+
+  hp::FEValues<dim> hp_fe_values(hybrid_collections.mapping,
+                                 hybrid_collections.fe,
+                                 hybrid_collections.cell_quadrature,
+                                 update_JxW_values);
+  double            local_volume = 0;
+  for (const auto &cell : dof_handler->active_cell_iterators())
+    if (cell->is_locally_owned())
+      {
+        hp_fe_values.reinit(cell);
+        for (const double JxW :
+             hp_fe_values.get_present_fe_values().get_JxW_values())
+          local_volume += JxW;
+      }
+  return Utilities::MPI::sum(local_volume,
+                             triangulation->get_mpi_communicator());
+}
+
+template <int dim>
+void
+Tracer<dim>::add_dirichlet_constraints(const types::boundary_id   id,
+                                       const Function<dim>       &function,
+                                       AffineConstraints<double> &constraints)
+{
+  if (hybrid)
+    VectorTools::interpolate_boundary_values(
+      hybrid_collections.mapping, *this->dof_handler, id, function, constraints);
+  else
+    VectorTools::interpolate_boundary_values(*this->dof_handler,
+                                             id,
+                                             function,
+                                             constraints);
+}
+
+template <int dim>
 void
 Tracer<dim>::setup_dofs()
 {
   verify_consistency_of_boundary_conditions();
 
-  dof_handler->distribute_dofs(*fe);
+  if (hybrid)
+    {
+      // One finite element per cell type
+      HybridMesh::set_active_fe_indices(*dof_handler);
+      dof_handler->distribute_dofs(hybrid_collections.fe);
+    }
+  else
+    dof_handler->distribute_dofs(*fe);
   DoFRenumbering::Cuthill_McKee(*this->dof_handler);
 
   auto mpi_communicator = triangulation->get_mpi_communicator();
@@ -1413,8 +1506,7 @@ Tracer<dim>::update_boundary_conditions()
         {
           this->simulation_parameters.tracer_boundary_conditions.tracer.at(id)
             ->set_time(time);
-          VectorTools::interpolate_boundary_values(
-            *this->dof_handler,
+          add_dirichlet_constraints(
             id,
             *this->simulation_parameters.tracer_boundary_conditions.tracer.at(
               id),
@@ -1455,11 +1547,9 @@ Tracer<dim>::define_zero_constraints()
     {
       if (type == BoundaryConditions::TracerBoundaryType::dirichlet)
         {
-          VectorTools::interpolate_boundary_values(
-            *this->dof_handler,
-            id,
-            Functions::ZeroFunction<dim>(),
-            zero_constraints);
+          add_dirichlet_constraints(id,
+                                    Functions::ZeroFunction<dim>(),
+                                    zero_constraints);
         }
       if (type == BoundaryConditions::TracerBoundaryType::periodic)
         {
@@ -1495,8 +1585,7 @@ Tracer<dim>::define_non_zero_constraints()
       // Dirichlet condition : imposed temperature at i_bc
       if (type == BoundaryConditions::TracerBoundaryType::dirichlet)
         {
-          VectorTools::interpolate_boundary_values(
-            *this->dof_handler,
+          add_dirichlet_constraints(
             id,
             *this->simulation_parameters.tracer_boundary_conditions.tracer.at(
               id),
@@ -1525,7 +1614,7 @@ template <int dim>
 void
 Tracer<dim>::set_initial_conditions()
 {
-  VectorTools::interpolate(*this->get_mapping(),
+  VectorTools::interpolate(get_mapping_collection(),
                            *dof_handler,
                            simulation_parameters.initial_condition->tracer,
                            newton_update);
@@ -1562,14 +1651,25 @@ void
 Tracer<dim>::compute_kelly(dealii::Vector<float> &estimated_error_per_cell,
                            const ComponentMask   &component_mask)
 {
-  KellyErrorEstimator<dim>::estimate(
-    *this->get_mapping(),
-    *this->dof_handler,
-    *this->face_quadrature,
-    typename std::map<types::boundary_id, const Function<dim, double> *>(),
-    *this->present_solution,
-    estimated_error_per_cell,
-    component_mask);
+  if (hybrid)
+    // Each side of a face integrates with the face rule of its own cell type
+    KellyErrorEstimator<dim>::estimate(
+      hybrid_collections.mapping,
+      *this->dof_handler,
+      hybrid_collections.face_quadrature_collections,
+      typename std::map<types::boundary_id, const Function<dim, double> *>(),
+      *this->present_solution,
+      estimated_error_per_cell,
+      component_mask);
+  else
+    KellyErrorEstimator<dim>::estimate(
+      *this->get_mapping(),
+      *this->dof_handler,
+      *this->face_quadrature,
+      typename std::map<types::boundary_id, const Function<dim, double> *>(),
+      *this->present_solution,
+      estimated_error_per_cell,
+      component_mask);
 }
 
 template <int dim>

@@ -7,6 +7,24 @@
 
 #include <solvers/tracer_scratch_data.h>
 
+namespace
+{
+  // The values computed by the FEValues of the tracer
+  inline UpdateFlags
+  tracer_update_flags(const bool uses_dg)
+  {
+    return update_values | update_quadrature_points | update_JxW_values |
+           update_gradients | (uses_dg ? update_default : update_hessians);
+  }
+
+  inline UpdateFlags
+  interface_update_flags()
+  {
+    return update_values | update_gradients | update_quadrature_points |
+           update_JxW_values | update_normal_vectors;
+  }
+} // namespace
+
 template <int dim>
 TracerScratchData<dim>::TracerScratchData(
   const PhysicalPropertiesManager &properties_manager,
@@ -16,61 +34,76 @@ TracerScratchData<dim>::TracerScratchData(
   const Mapping<dim>              &mapping,
   const FiniteElement<dim>        &fe_fd,
   const bool                       uses_dg)
+  : TracerScratchData(properties_manager,
+                      hp::FECollection<dim>(fe_tracer),
+                      hp::QCollection<dim>(quadrature),
+                      std::vector<hp::QCollection<dim - 1>>{
+                        hp::QCollection<dim - 1>(face_quadrature)},
+                      hp::MappingCollection<dim>(mapping),
+                      hp::FECollection<dim>(fe_fd),
+                      uses_dg)
+{}
+
+template <int dim>
+TracerScratchData<dim>::TracerScratchData(
+  const PhysicalPropertiesManager             &properties_manager,
+  const hp::FECollection<dim>                 &fe_tracer,
+  const hp::QCollection<dim>                  &quadrature,
+  const std::vector<hp::QCollection<dim - 1>> &face_quadratures,
+  const hp::MappingCollection<dim>            &mapping,
+  const hp::FECollection<dim>                 &fe_fd,
+  const bool                                   uses_dg)
   : uses_dg(uses_dg)
   , properties_manager(properties_manager)
-  , fe_values_tracer(mapping,
-                     fe_tracer,
-                     quadrature,
-                     update_values | update_quadrature_points |
-                       update_JxW_values | update_gradients |
-                       (uses_dg ? update_default : update_hessians))
-  , fe_interface_values_tracer(mapping,
-                               fe_tracer,
-                               face_quadrature,
-                               update_values | update_gradients |
-                                 update_quadrature_points | update_JxW_values |
-                                 update_normal_vectors)
-  , fe_values_fd(mapping, fe_fd, quadrature, update_values | update_gradients)
-  , fe_face_values_fd(mapping, fe_fd, face_quadrature, update_values)
+  , fe_collection_tracer(fe_tracer)
+  , quadrature_collection(quadrature)
+  , face_quadrature_collections(face_quadratures)
+  , mapping_collection(mapping)
+  , fe_collection_fd(fe_fd)
+  , hp_fe_values_tracer(this->mapping_collection,
+                        this->fe_collection_tracer,
+                        this->quadrature_collection,
+                        tracer_update_flags(uses_dg))
+  , fe_degree(fe_tracer[0].degree)
+  , fe_interface_values_tracer(this->mapping_collection[0],
+                               this->fe_collection_tracer[0],
+                               this->face_quadrature_collections[0][0],
+                               interface_update_flags())
+  , hp_fe_values_fd(this->mapping_collection,
+                    this->fe_collection_fd,
+                    this->quadrature_collection,
+                    update_values | update_gradients)
+  , hp_fe_face_values_fd(this->mapping_collection,
+                         this->fe_collection_fd,
+                         this->face_quadrature_collections,
+                         update_values)
 {
+  Assert(!uses_dg || fe_tracer.size() == 1,
+         ExcMessage("The DG formulation of the tracer is not available on "
+                    "hybrid meshes."));
+  // Sized for the first cell type; reinit() reallocates for other types.
+  this->n_q_points = this->quadrature_collection[0].size();
+  this->n_dofs     = this->fe_collection_tracer[0].n_dofs_per_cell();
   allocate();
 }
 
 template <int dim>
 TracerScratchData<dim>::TracerScratchData(const TracerScratchData<dim> &sd)
-  : uses_dg(sd.uses_dg)
-  , properties_manager(sd.properties_manager)
-  , fe_values_tracer(sd.fe_values_tracer.get_mapping(),
-                     sd.fe_values_tracer.get_fe(),
-                     sd.fe_values_tracer.get_quadrature(),
-                     update_values | update_quadrature_points |
-                       update_JxW_values | update_gradients |
-                       (sd.uses_dg ? update_default : update_hessians))
-  , fe_interface_values_tracer(sd.fe_interface_values_tracer.get_mapping(),
-                               sd.fe_interface_values_tracer.get_fe(),
-                               sd.fe_interface_values_tracer.get_quadrature(),
-                               update_values | update_gradients |
-                                 update_quadrature_points | update_JxW_values |
-                                 update_normal_vectors)
-  , fe_values_fd(sd.fe_values_fd.get_mapping(),
-                 sd.fe_values_fd.get_fe(),
-                 sd.fe_values_fd.get_quadrature(),
-                 update_values | update_gradients)
-  , fe_face_values_fd(sd.fe_face_values_fd.get_mapping(),
-                      sd.fe_face_values_fd.get_fe(),
-                      sd.fe_face_values_fd.get_quadrature(),
-                      update_values)
-{
-  allocate();
-}
+  : TracerScratchData(sd.properties_manager,
+                      sd.fe_collection_tracer,
+                      sd.quadrature_collection,
+                      sd.face_quadrature_collections,
+                      sd.mapping_collection,
+                      sd.fe_collection_fd,
+                      sd.uses_dg)
+{}
 
 template <int dim>
 void
 TracerScratchData<dim>::allocate()
 {
-  // Initialize size of arrays
-  this->n_q_points = fe_values_tracer.get_quadrature().size();
-  this->n_dofs     = fe_values_tracer.get_fe().n_dofs_per_cell();
+  // Initialize size of arrays, for the number of quadrature points and degrees
+  // of freedom set by the caller (those of the present cell type)
 
   // Initialize arrays related to quadrature
   this->JxW.reinit(n_q_points);
@@ -132,13 +165,12 @@ TracerScratchData<dim>::allocate()
       this->laplacian_phi.reinit(n_q_points, n_dofs);
     }
 
+  // Assigned rather than inserted, since allocate() is called again when the
+  // number of quadrature points changes (hybrid meshes)
   if (properties_manager.field_is_required(field::levelset))
-    fields.insert(
-      std::pair<field, std::vector<double>>(field::levelset, n_q_points));
+    fields[field::levelset] = std::vector<double>(n_q_points);
   if (properties_manager.field_is_required(field::tracer_concentration))
-    fields.insert(
-      std::pair<field, std::vector<double>>(field::tracer_concentration,
-                                            n_q_points));
+    fields[field::tracer_concentration] = std::vector<double>(n_q_points);
 }
 
 
@@ -151,56 +183,67 @@ TracerScratchData<dim>::reinit(
   const std::vector<VectorType>                        &previous_solutions,
   const Function<dim>                                  *source_function)
 {
-  this->fe_values_tracer.reinit(cell);
+  this->hp_fe_values_tracer.reinit(cell);
+  const FEValues<dim> &fe_values_tracer = this->fe_values_tracer();
 
-  quadrature_points = this->fe_values_tracer.get_quadrature_points();
-  auto &fe_tracer   = this->fe_values_tracer.get_fe();
+  // On a hybrid mesh, the number of quadrature points and degrees of freedom
+  // changes with the cell type
+  if (fe_values_tracer.n_quadrature_points != this->n_q_points ||
+      fe_values_tracer.dofs_per_cell != this->n_dofs)
+    {
+      this->n_q_points = fe_values_tracer.n_quadrature_points;
+      this->n_dofs     = fe_values_tracer.dofs_per_cell;
+      allocate();
+    }
+
+  quadrature_points = fe_values_tracer.get_quadrature_points();
+  auto &fe_tracer   = fe_values_tracer.get_fe();
 
   source_function->value_list(quadrature_points, source);
 
   // Compute cell diameter
   double cell_measure =
-    compute_cell_measure_with_JxW(this->fe_values_tracer.get_JxW_values());
+    compute_cell_measure_with_JxW(fe_values_tracer.get_JxW_values());
   this->cell_size = compute_cell_diameter<dim>(cell_measure, fe_tracer.degree);
 
   // Gather tracer (values, gradient and laplacian)
-  this->fe_values_tracer.get_function_values(current_solution,
+  fe_values_tracer.get_function_values(current_solution,
                                              this->tracer_values);
-  this->fe_values_tracer.get_function_gradients(current_solution,
+  fe_values_tracer.get_function_gradients(current_solution,
                                                 this->tracer_gradients);
 
   // The laplacian and the previous gradient are only used by the
   // stabilization of the continuous formulation
   if (!uses_dg)
     {
-      this->fe_values_tracer.get_function_laplacians(current_solution,
+      fe_values_tracer.get_function_laplacians(current_solution,
                                                      this->tracer_laplacians);
-      this->fe_values_tracer.get_function_gradients(
+      fe_values_tracer.get_function_gradients(
         previous_solutions[0], this->previous_tracer_gradients);
     }
 
   // Gather previous tracer values
   for (unsigned int p = 0; p < previous_solutions.size(); ++p)
     {
-      this->fe_values_tracer.get_function_values(previous_solutions[p],
+      fe_values_tracer.get_function_values(previous_solutions[p],
                                                  previous_tracer_values[p]);
     }
 
   for (unsigned int q = 0; q < n_q_points; ++q)
     {
-      this->JxW[q] = this->fe_values_tracer.JxW(q);
+      this->JxW[q] = fe_values_tracer.JxW(q);
 
       for (unsigned int k = 0; k < n_dofs; ++k)
         {
           // Shape function
-          this->phi[q][k]      = this->fe_values_tracer.shape_value(k, q);
-          this->grad_phi[q][k] = this->fe_values_tracer.shape_grad(k, q);
+          this->phi[q][k]      = fe_values_tracer.shape_value(k, q);
+          this->grad_phi[q][k] = fe_values_tracer.shape_grad(k, q);
         }
 
       if (!uses_dg)
         for (unsigned int k = 0; k < n_dofs; ++k)
           {
-            this->hess_phi[q][k] = this->fe_values_tracer.shape_hessian(k, q);
+            this->hess_phi[q][k] = fe_values_tracer.shape_hessian(k, q);
             this->laplacian_phi[q][k] = trace(this->hess_phi[q][k]);
           }
     }
@@ -217,9 +260,9 @@ TracerScratchData<dim>::reinit_signed_distance(
 {
   if (properties_manager.field_is_required(field::levelset))
     {
-      this->fe_values_tracer.reinit(cell);
+      this->hp_fe_values_tracer.reinit(cell);
 
-      quadrature_points = this->fe_values_tracer.get_quadrature_points();
+      quadrature_points = this->fe_values_tracer().get_quadrature_points();
 
       Assert(
         immersed_solid_shape != nullptr,
@@ -270,13 +313,18 @@ TracerScratchData<dim>::reinit_velocity(
   const Parameters::ALE<dim>                            &ale,
   const std::shared_ptr<Functions::ParsedFunction<dim>> &drift_velocity)
 {
-  this->fe_values_fd.reinit(cell);
+  // The active FE index of the fluid dynamics cell is the one of the tracer
+  // cell, so that the quadrature is the same
+  this->hp_fe_values_fd.reinit(cell);
+  const FEValues<dim> &fe_values_fd =
+    this->hp_fe_values_fd.get_present_fe_values();
+  AssertDimension(fe_values_fd.n_quadrature_points, this->n_q_points);
 
-  this->fe_values_fd[velocities].get_function_values(velocity_solution,
-                                                     velocity_values);
+  fe_values_fd[velocities].get_function_values(velocity_solution,
+                                               velocity_values);
 
-  this->fe_values_fd[velocities].get_function_divergences(velocity_solution,
-                                                          velocity_divergences);
+  fe_values_fd[velocities].get_function_divergences(velocity_solution,
+                                                    velocity_divergences);
 
   // Add the drift velocity to the velocity to account for tracer drift flux
   // modeling
@@ -336,7 +384,7 @@ TracerScratchData<dim>::reinit_internal_face(
   const double extent_there =
     neigh_cell->measure() / neigh_cell->face(neigh_face_no)->measure();
 
-  penalty_factor = get_penalty_factor(fe_values_tracer.get_fe().degree,
+  penalty_factor = get_penalty_factor(fe_degree,
                                       extent_here,
                                       extent_there);
 
@@ -395,7 +443,7 @@ TracerScratchData<dim>::reinit_boundary_face(
   this->boundary_index = boundary_index;
 
   const double extent_here = cell->measure() / cell->face(face_no)->measure();
-  this->penalty_factor = get_penalty_factor(fe_values_tracer.get_fe().degree,
+  this->penalty_factor = get_penalty_factor(fe_degree,
                                             extent_here,
                                             extent_here);
 }
@@ -411,10 +459,10 @@ TracerScratchData<dim>::reinit_face_velocity(
   const Parameters::ALE<dim>                            &ale,
   const std::shared_ptr<Functions::ParsedFunction<dim>> &drift_velocity)
 {
-  fe_face_values_fd.reinit(velocity_cell, face_no);
+  hp_fe_face_values_fd.reinit(velocity_cell, face_no);
 
-  fe_face_values_fd[velocities].get_function_values(velocity_solution,
-                                                    face_velocity_values);
+  hp_fe_face_values_fd.get_present_fe_values()[velocities].get_function_values(
+    velocity_solution, face_velocity_values);
 
 
   // Add the drift velocity to the velocity to account for tracer drift flux
@@ -486,7 +534,7 @@ TracerScratchData<dim>::reinit_mortar(
   for (unsigned int q = 0; q < n_q_points; ++q)
     {
       // Shift quadrature point by the center of rotation
-      const auto p = fe_values_tracer.quadrature_point(q) -
+      const auto p = fe_values_tracer().quadrature_point(q) -
                      mortar_parameters.center_of_rotation;
 
       // Compute terms of u_ale

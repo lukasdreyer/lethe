@@ -12,6 +12,11 @@
 #include <deal.II/fe/fe_interface_values.h>
 #include <deal.II/fe/fe_system.h>
 
+#include <deal.II/hp/fe_collection.h>
+#include <deal.II/hp/fe_values.h>
+#include <deal.II/hp/mapping_collection.h>
+#include <deal.II/hp/q_collection.h>
+
 using namespace dealii;
 
 /**
@@ -84,6 +89,50 @@ public:
    * @param mapping The mapping of the domain in which the Navier-Stokes equations are solved
    */
   TracerScratchData(const TracerScratchData<dim> &sd);
+
+  /**
+   * @brief Constructor for meshes that mix cell types (hybrid meshes): the
+   * finite elements, quadratures and mappings of each cell type, in hp
+   * collections indexed by the active FE index of a cell, which is the same in
+   * the DoFHandlers of the tracer and of the fluid dynamics.
+   *
+   * The number of quadrature points and degrees of freedom (n_q_points,
+   * n_dofs) then depend on the cell: reinit() sets them, and reallocates the
+   * members, whenever the type of the cell changes. Only the continuous
+   * formulation is supported (uses_dg must be false).
+   *
+   * @param fe_tracer The tracer element of each cell type
+   *
+   * @param quadrature The cell quadrature of each cell type
+   *
+   * @param face_quadratures For each cell type, one face quadrature for all
+   * faces, or one per face (wedges and pyramids)
+   *
+   * @param mapping The mapping of each cell type
+   *
+   * @param fe_fd The fluid dynamics element of each cell type
+   *
+   * @param uses_dg If true, the scratch is used for the discontinuous Galerkin
+   * formulation
+   */
+  TracerScratchData(
+    const PhysicalPropertiesManager             &properties_manager,
+    const hp::FECollection<dim>                 &fe_tracer,
+    const hp::QCollection<dim>                  &quadrature,
+    const std::vector<hp::QCollection<dim - 1>> &face_quadratures,
+    const hp::MappingCollection<dim>            &mapping,
+    const hp::FECollection<dim>                 &fe_fd,
+    const bool                                   uses_dg);
+
+  /**
+   * @brief The FEValues object of the tracer on the present cell (the one of
+   * its cell type), valid after reinit().
+   */
+  const FEValues<dim> &
+  fe_values_tracer() const
+  {
+    return hp_fe_values_tracer.get_present_fe_values();
+  }
 
 
   /** @brief Allocates the memory for the scratch.
@@ -280,8 +329,23 @@ public:
   // (dk/dC)
   std::vector<double> grad_tracer_reaction_prefactor;
 
-  // FEValues for the Tracer problem
-  FEValues<dim>          fe_values_tracer;
+  // The finite elements, quadratures and mappings of the tracer and of the
+  // fluid dynamics, one entry per cell type (a single entry unless the mesh is
+  // hybrid). The hp::FEValues objects below refer to them.
+  hp::FECollection<dim>                 fe_collection_tracer;
+  hp::QCollection<dim>                  quadrature_collection;
+  std::vector<hp::QCollection<dim - 1>> face_quadrature_collections;
+  hp::MappingCollection<dim>            mapping_collection;
+  hp::FECollection<dim>                 fe_collection_fd;
+
+  // FEValues for the Tracer problem. After reinit(), the FEValues object of
+  // the present cell is fe_values_tracer().
+  hp::FEValues<dim> hp_fe_values_tracer;
+  // Degree of the tracer element
+  unsigned int fe_degree;
+  // The internal and boundary faces are only used by the DG formulation, which
+  // is not available on hybrid meshes: this object uses the element, mapping
+  // and face quadrature of the first cell type.
   FEInterfaceValues<dim> fe_interface_values_tracer;
 
   unsigned int n_dofs;
@@ -346,8 +410,8 @@ public:
    */
   FEValuesExtractors::Vector velocities;
   // This FEValues must mandatorily be instantiated for the velocity
-  FEValues<dim>               fe_values_fd;
-  FEFaceValues<dim>           fe_face_values_fd;
+  hp::FEValues<dim>           hp_fe_values_fd;
+  hp::FEFaceValues<dim>       hp_fe_face_values_fd;
   std::vector<Tensor<1, dim>> velocity_values;
   std::vector<double>         velocity_divergences;
   std::vector<Tensor<1, dim>> face_velocity_values;

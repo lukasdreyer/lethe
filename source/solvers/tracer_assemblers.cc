@@ -62,7 +62,7 @@ TracerAssemblerCore<dim>::assemble_matrix(
         tracer_gradient_for_dcdd.norm();
 
       // Shock capturing viscosity term
-      const double order = scratch_data.fe_values_tracer.get_fe().degree;
+      const double order = scratch_data.fe_degree;
 
       const double vdcdd = (0.5 * h) * (velocity.norm() * velocity.norm()) *
                            pow(tracer_gradient_for_dcdd.norm() * h, order);
@@ -189,7 +189,7 @@ TracerAssemblerCore<dim>::assemble_rhs(
         tracer_gradient_for_dcdd.norm();
 
       // Shock capturing viscosity term
-      const double order = scratch_data.fe_values_tracer.get_fe().degree;
+      const double order = scratch_data.fe_degree;
 
 
       const double vdcdd = (0.5 * h) * (velocity.norm() * velocity.norm()) *
