@@ -159,14 +159,26 @@ Tracer<dim>::assemble_system_matrix_dg()
   const DoFHandler<dim> &dof_handler_fluid =
     multiphysics->get_dof_handler(PhysicsID::fluid_dynamics);
 
-  auto scratch_data = TracerScratchData<dim>(
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->face_quadrature,
-    *this->get_mapping(),
-    dof_handler_fluid.get_fe(),
-    /*uses_dg = */ true);
+  // On a hybrid mesh, the finite elements, quadratures and mappings of each
+  // cell type, and the face quadratures of each face of each cell type; the
+  // fluid dynamics DoFHandler has the same FE indices
+  auto scratch_data =
+    hybrid ? TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               hybrid_collections.fe,
+               hybrid_collections.cell_quadrature,
+               hybrid_collections.face_quadrature_collections,
+               hybrid_collections.mapping,
+               dof_handler_fluid.get_fe_collection(),
+               /*uses_dg = */ true) :
+             TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               *this->fe,
+               *this->cell_quadrature,
+               *this->face_quadrature,
+               *this->get_mapping(),
+               dof_handler_fluid.get_fe(),
+               /*uses_dg = */ true);
 
   StabilizedDGMethodsCopyData copy_data(this->fe->n_dofs_per_cell(),
                                         this->cell_quadrature->size());
@@ -486,14 +498,26 @@ Tracer<dim>::assemble_system_rhs_dg()
   const DoFHandler<dim> &dof_handler_fluid =
     multiphysics->get_dof_handler(PhysicsID::fluid_dynamics);
 
-  auto scratch_data = TracerScratchData<dim>(
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->face_quadrature,
-    *this->get_mapping(),
-    dof_handler_fluid.get_fe(),
-    /*uses_dg = */ true);
+  // On a hybrid mesh, the finite elements, quadratures and mappings of each
+  // cell type, and the face quadratures of each face of each cell type; the
+  // fluid dynamics DoFHandler has the same FE indices
+  auto scratch_data =
+    hybrid ? TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               hybrid_collections.fe,
+               hybrid_collections.cell_quadrature,
+               hybrid_collections.face_quadrature_collections,
+               hybrid_collections.mapping,
+               dof_handler_fluid.get_fe_collection(),
+               /*uses_dg = */ true) :
+             TracerScratchData<dim>(
+               this->simulation_parameters.physical_properties_manager,
+               *this->fe,
+               *this->cell_quadrature,
+               *this->face_quadrature,
+               *this->get_mapping(),
+               dof_handler_fluid.get_fe(),
+               /*uses_dg = */ true);
 
   StabilizedDGMethodsCopyData copy_data(this->fe->n_dofs_per_cell(),
                                         this->cell_quadrature->size());
@@ -1372,6 +1396,14 @@ Tracer<dim>::add_dirichlet_constraints(const types::boundary_id   id,
                                        const Function<dim>       &function,
                                        AffineConstraints<double> &constraints)
 {
+  // With the DG formulation, Dirichlet conditions are imposed weakly (Nitsche)
+  // and no degree of freedom lies on the boundary: there is nothing to
+  // constrain. (On a hybrid mesh, interpolate_boundary_values() would also
+  // query the face support points of the DG elements, which a debug build of
+  // deal.II rejects for elements without face degrees of freedom.)
+  if (simulation_parameters.fem_parameters.tracer_uses_dg)
+    return;
+
   if (hybrid)
     VectorTools::interpolate_boundary_values(
       hybrid_collections.mapping, *this->dof_handler, id, function, constraints);

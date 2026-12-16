@@ -65,10 +65,21 @@ TracerScratchData<dim>::TracerScratchData(
                         this->quadrature_collection,
                         tracer_update_flags(uses_dg))
   , fe_degree(fe_tracer[0].degree)
-  , fe_interface_values_tracer(this->mapping_collection[0],
-                               this->fe_collection_tracer[0],
-                               this->face_quadrature_collections[0][0],
-                               interface_update_flags())
+  , fe_interface_values_storage(
+      // With a single cell type, the FEInterfaceValues of a single element,
+      // otherwise the face rules of each element and face
+      fe_tracer.size() == 1 ?
+        std::make_unique<FEInterfaceValues<dim>>(
+          this->mapping_collection[0],
+          this->fe_collection_tracer[0],
+          this->face_quadrature_collections[0][0],
+          interface_update_flags()) :
+        std::make_unique<FEInterfaceValues<dim>>(
+          this->mapping_collection,
+          this->fe_collection_tracer,
+          this->face_quadrature_collections,
+          interface_update_flags()))
+  , fe_interface_values_tracer(*fe_interface_values_storage)
   , hp_fe_values_fd(this->mapping_collection,
                     this->fe_collection_fd,
                     this->quadrature_collection,
@@ -78,9 +89,6 @@ TracerScratchData<dim>::TracerScratchData(
                          this->face_quadrature_collections,
                          update_values)
 {
-  Assert(!uses_dg || fe_tracer.size() == 1,
-         ExcMessage("The DG formulation of the tracer is not available on "
-                    "hybrid meshes."));
   // Sized for the first cell type; reinit() reallocates for other types.
   this->n_q_points = this->quadrature_collection[0].size();
   this->n_dofs     = this->fe_collection_tracer[0].n_dofs_per_cell();
@@ -129,10 +137,16 @@ TracerScratchData<dim>::allocate()
   this->tracer_reaction_prefactor      = std::vector<double>(n_q_points);
   this->grad_tracer_reaction_prefactor = std::vector<double>(n_q_points);
 
-  // Arrays related to the faces, which are only used by the DG assemblers
-  const unsigned int n_face_q_points =
-    fe_interface_values_tracer.get_quadrature().size();
-  const unsigned int max_n_interface_dofs = 2 * n_dofs;
+  // Arrays related to the faces, which are only used by the DG assemblers.
+  // They are allocated for the largest face and the largest pair of cells over
+  // all cell types; resize_face_arrays() sets the size of the vectors for the
+  // present face.
+  unsigned int n_face_q_points = 0;
+  for (const auto &face_quadratures : face_quadrature_collections)
+    n_face_q_points =
+      std::max(n_face_q_points, face_quadratures.max_n_quadrature_points());
+  const unsigned int max_n_interface_dofs =
+    2 * fe_collection_tracer.max_dofs_per_cell();
   this->tracer_diffusivity_face = std::vector<double>(n_face_q_points);
   this->face_velocity_values    = std::vector<Tensor<1, dim>>(n_face_q_points);
   this->values_here             = std::vector<double>(n_face_q_points);
@@ -173,6 +187,40 @@ TracerScratchData<dim>::allocate()
     fields[field::tracer_concentration] = std::vector<double>(n_q_points);
 }
 
+
+template <int dim>
+void
+TracerScratchData<dim>::set_face_quadrature_points()
+{
+  // On a cell with faces of different types (wedges and pyramids), the
+  // vector of quadrature points of the face values has the size of the
+  // largest face rule: only the first n_quadrature_points entries belong to
+  // the present face. (FEInterfaceValues::n_quadrature_points is not updated
+  // by the reinit() for boundary faces, so the count of the first side is
+  // used.)
+  const FEFaceValuesBase<dim> &fe_face =
+    fe_interface_values_tracer.get_fe_face_values(0);
+  const auto &points = fe_face.get_quadrature_points();
+  face_quadrature_points.assign(points.begin(),
+                                points.begin() + fe_face.n_quadrature_points);
+}
+
+template <int dim>
+void
+TracerScratchData<dim>::resize_face_arrays(const unsigned int n_face_q_points)
+{
+  // The vectors filled by the get_function_*() functions of the face values
+  // must have the size of the face; the tables keep their maximal size.
+  if (values_here.size() == n_face_q_points)
+    return;
+  tracer_diffusivity_face.resize(n_face_q_points);
+  face_velocity_values.resize(n_face_q_points);
+  values_here.resize(n_face_q_points);
+  values_there.resize(n_face_q_points);
+  tracer_value_jump.resize(n_face_q_points);
+  gradients_here.resize(n_face_q_points);
+  tracer_average_gradient.resize(n_face_q_points);
+}
 
 template <int dim>
 template <typename VectorType>
@@ -287,8 +335,7 @@ TracerScratchData<dim>::reinit_signed_distance_at_face(
   if (properties_manager.field_is_required(field::levelset))
     {
       fe_interface_values_tracer.reinit(cell, face_no);
-      face_quadrature_points =
-        fe_interface_values_tracer.get_quadrature_points();
+      set_face_quadrature_points();
 
       Assert(
         immersed_solid_shape != nullptr,
@@ -376,7 +423,8 @@ TracerScratchData<dim>::reinit_internal_face(
 {
   fe_interface_values_tracer.reinit(
     cell, face_no, sub_face_no, neigh_cell, neigh_face_no, neigh_sub_face_no);
-  face_quadrature_points = fe_interface_values_tracer.get_quadrature_points();
+  set_face_quadrature_points();
+  resize_face_arrays(face_quadrature_points.size());
 
   n_interface_dofs = fe_interface_values_tracer.n_current_interface_dofs();
 
@@ -435,7 +483,8 @@ TracerScratchData<dim>::reinit_boundary_face(
   fe_interface_values_tracer.reinit(cell, face_no);
   const FEFaceValuesBase<dim> &fe_face =
     fe_interface_values_tracer.get_fe_face_values(0);
-  face_quadrature_points = fe_interface_values_tracer.get_quadrature_points();
+  set_face_quadrature_points();
+  resize_face_arrays(face_quadrature_points.size());
 
   fe_face.get_function_values(current_solution, values_here);
   fe_face.get_function_gradients(current_solution, gradients_here);
@@ -459,7 +508,13 @@ TracerScratchData<dim>::reinit_face_velocity(
   const Parameters::ALE<dim>                            &ale,
   const std::shared_ptr<Functions::ParsedFunction<dim>> &drift_velocity)
 {
+  // The face of the velocity cell is the first side of the interface, a full
+  // face (mesh_loop() assembles a hanging face from the finer cell), with the
+  // face rule of the same cell type: the points are those of the interface.
   hp_fe_face_values_fd.reinit(velocity_cell, face_no);
+  AssertDimension(
+    hp_fe_face_values_fd.get_present_fe_values().n_quadrature_points,
+    face_quadrature_points.size());
 
   hp_fe_face_values_fd.get_present_fe_values()[velocities].get_function_values(
     velocity_solution, face_velocity_values);

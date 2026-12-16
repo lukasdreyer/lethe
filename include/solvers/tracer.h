@@ -85,24 +85,24 @@ public:
         // quadrature per cell type, in hp collections with the same indices as
         // those of the fluid dynamics (HybridMesh::fe_index_of())
         AssertThrow(
-          !simulation_parameters.fem_parameters.tracer_uses_dg,
-          ExcMessage(
-            "The DG formulation of the tracer is not available on hybrid "
-            "meshes yet."));
-        AssertThrow(
           !simulation_parameters.post_processing.calculate_tracer_flow_rate,
           ExcMessage("The tracer flow rate is not available on hybrid meshes "
                      "yet."));
 
         const unsigned int degree =
           simulation_parameters.fem_parameters.tracer_degree;
-        hybrid_collections =
-          HybridMesh::ScalarCollections<dim>(degree, degree + 1);
+        // Continuous or discontinuous elements of each cell type
+        hybrid_collections = HybridMesh::ScalarCollections<dim>(
+          degree,
+          degree + 1,
+          simulation_parameters.fem_parameters.tracer_uses_dg);
 
         // The objects of the first cell type (the hypercube), for code that
         // does not use the collections
         fe              = hybrid_collections.fe[0].clone();
-        mapping         = std::make_shared<MappingFE<dim>>(*fe);
+        mapping =
+          std::make_shared<MappingFE<dim>>(*HybridMesh::lagrange_element<dim>(
+            ReferenceCells::get_hypercube<dim>(), std::max(degree, 1u)));
         cell_quadrature = std::make_shared<Quadrature<dim>>(
           hybrid_collections.cell_quadrature[0]);
         face_quadrature = std::make_shared<Quadrature<dim - 1>>(

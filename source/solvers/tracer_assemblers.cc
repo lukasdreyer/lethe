@@ -476,7 +476,8 @@ TracerAssemblerSIPG<dim>::assemble_matrix(
 {
   const double                  penalty_factor = scratch_data.penalty_factor;
   const FEInterfaceValues<dim> &fe_iv = scratch_data.fe_interface_values_tracer;
-  const auto                   &q_points       = fe_iv.get_quadrature_points();
+  // The points of the present face (see TracerScratchData::face_quadrature_points)
+  const auto &q_points = scratch_data.face_quadrature_points;
   auto                         &copy_data_face = copy_data.face_data.back();
   const unsigned int            n_dofs = fe_iv.n_current_interface_dofs();
 
@@ -532,7 +533,8 @@ TracerAssemblerSIPG<dim>::assemble_rhs(
 {
   const double                  penalty_factor = scratch_data.penalty_factor;
   const FEInterfaceValues<dim> &fe_iv = scratch_data.fe_interface_values_tracer;
-  const auto                   &q_points = fe_iv.get_quadrature_points();
+  // The points of the present face (see TracerScratchData::face_quadrature_points)
+  const auto &q_points = scratch_data.face_quadrature_points;
   const unsigned int            n_dofs   = fe_iv.n_current_interface_dofs();
 
   auto &copy_data_face = copy_data.face_data.back();
@@ -589,7 +591,8 @@ TracerAssemblerBoundaryNitsche<dim>::assemble_matrix(
   const unsigned int           boundary_index = scratch_data.boundary_index;
   const FEFaceValuesBase<dim> &fe_face =
     scratch_data.fe_interface_values_tracer.get_fe_face_values(0);
-  const auto &q_points = fe_face.get_quadrature_points();
+  // The points of the present face (see TracerScratchData::face_quadrature_points)
+  const auto &q_points = scratch_data.face_quadrature_points;
 
   const double beta = scratch_data.penalty_factor;
 
@@ -665,7 +668,8 @@ TracerAssemblerBoundaryNitsche<dim>::assemble_rhs(
   const unsigned int           boundary_index = scratch_data.boundary_index;
   const FEFaceValuesBase<dim> &fe_face =
     scratch_data.fe_interface_values_tracer.get_fe_face_values(0);
-  const auto &q_points = fe_face.get_quadrature_points();
+  // The points of the present face (see TracerScratchData::face_quadrature_points)
+  const auto &q_points = scratch_data.face_quadrature_points;
 
   const double beta = scratch_data.penalty_factor;
 

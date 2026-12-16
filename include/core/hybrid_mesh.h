@@ -8,6 +8,7 @@
 
 #include <deal.II/dofs/dof_handler.h>
 
+#include <deal.II/fe/fe_dgq.h>
 #include <deal.II/fe/fe_pyramid_p.h>
 #include <deal.II/fe/fe_q.h>
 #include <deal.II/fe/fe_simplex_p.h>
@@ -94,6 +95,25 @@ namespace HybridMesh
   }
 
   /**
+   * @brief Scalar discontinuous element of a given degree on a cell type:
+   * FE_DGQ on quadrilaterals and hexahedra, and the complete polynomials of
+   * the given degree on the other cell types.
+   */
+  template <int dim>
+  inline std::unique_ptr<FiniteElement<dim>>
+  dg_element(const ReferenceCell &reference_cell, const unsigned int degree)
+  {
+    if (reference_cell.is_hyper_cube())
+      return std::make_unique<FE_DGQ<dim>>(degree);
+    if (reference_cell.is_simplex())
+      return std::make_unique<FE_SimplexDGP<dim>>(degree);
+    if (reference_cell == ReferenceCells::Wedge)
+      return std::make_unique<FE_WedgeDGP<dim>>(degree);
+    Assert(reference_cell == ReferenceCells::Pyramid, ExcInternalError());
+    return std::make_unique<FE_PyramidDGP<dim>>(degree);
+  }
+
+  /**
    * @brief Face quadratures of a cell type: one rule for all faces if they
    * all have the same type, otherwise (wedges and pyramids) one rule per face.
    * This is the form hp::FEFaceValues and KellyErrorEstimator take.
@@ -121,7 +141,13 @@ namespace HybridMesh
   /**
    * @brief The finite element, mapping and quadratures of each cell type of
    * a scalar field discretized with continuous Lagrange elements, with an
-   * isoparametric mapping.
+   * isoparametric mapping, or with discontinuous elements, with the mapping
+   * of the continuous Lagrange element of the same degree (at least 1).
+   *
+   * The face quadratures are Gauss rules on quadrilaterals and Gauss-simplex
+   * rules on triangles for all cell types, so that the two sides of a face
+   * shared by two cell types produce the same points (as required by
+   * FEInterfaceValues with face quadratures per element and face).
    */
   template <int dim>
   struct ScalarCollections
@@ -129,14 +155,18 @@ namespace HybridMesh
     ScalarCollections() = default;
 
     ScalarCollections(const unsigned int degree,
-                      const unsigned int n_quadrature_points_1d)
+                      const unsigned int n_quadrature_points_1d,
+                      const bool         discontinuous = false)
     {
       for (const ReferenceCell &reference_cell : reference_cells<dim>())
         {
           AssertDimension(fe.size(), fe_index_of(reference_cell));
-          const auto element = lagrange_element<dim>(reference_cell, degree);
+          const auto element =
+            discontinuous ? dg_element<dim>(reference_cell, degree) :
+                            lagrange_element<dim>(reference_cell, degree);
           fe.push_back(*element);
-          mapping.push_back(MappingFE<dim>(*element));
+          mapping.push_back(MappingFE<dim>(
+            *lagrange_element<dim>(reference_cell, std::max(degree, 1u))));
           cell_quadrature.push_back(
             reference_cell.template get_gauss_type_quadrature<dim>(
               n_quadrature_points_1d));

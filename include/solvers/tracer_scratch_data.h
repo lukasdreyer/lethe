@@ -17,6 +17,8 @@
 #include <deal.II/hp/mapping_collection.h>
 #include <deal.II/hp/q_collection.h>
 
+#include <memory>
+
 using namespace dealii;
 
 /**
@@ -123,6 +125,24 @@ public:
     const hp::MappingCollection<dim>            &mapping,
     const hp::FECollection<dim>                 &fe_fd,
     const bool                                   uses_dg);
+
+  /**
+   * @brief Sets the size of the arrays of values at the quadrature points of
+   * the present face, which depends on the face type on a hybrid mesh.
+   *
+   * @param n_face_q_points Number of quadrature points of the face
+   */
+  void
+  resize_face_arrays(const unsigned int n_face_q_points);
+
+  /**
+   * @brief Sets face_quadrature_points to the quadrature points of the
+   * present face of fe_interface_values_tracer (after its reinit()), and only
+   * those: on a hybrid mesh, the face values of a cell with faces of
+   * different types keep the size of the largest face rule.
+   */
+  void
+  set_face_quadrature_points();
 
   /**
    * @brief The FEValues object of the tracer on the present cell (the one of
@@ -343,10 +363,13 @@ public:
   hp::FEValues<dim> hp_fe_values_tracer;
   // Degree of the tracer element
   unsigned int fe_degree;
-  // The internal and boundary faces are only used by the DG formulation, which
-  // is not available on hybrid meshes: this object uses the element, mapping
-  // and face quadrature of the first cell type.
-  FEInterfaceValues<dim> fe_interface_values_tracer;
+  // FEInterfaceValues of the internal and boundary faces, only used by the DG
+  // formulation. On a hybrid mesh, each side of a face uses the element,
+  // mapping and face quadrature of its own cell type and face (the rules
+  // produce the same points on both sides). fe_interface_values_tracer refers
+  // to the object owned by fe_interface_values_storage.
+  std::unique_ptr<FEInterfaceValues<dim>> fe_interface_values_storage;
+  FEInterfaceValues<dim>                 &fe_interface_values_tracer;
 
   unsigned int n_dofs;
   unsigned int n_interface_dofs;
