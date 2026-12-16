@@ -1234,6 +1234,10 @@ template <int dim>
 void
 Tracer<dim>::pre_mesh_adaptation()
 {
+  // write_checkpoint() registers solution_transfer for serialization, and a
+  // SolutionTransfer can only be registered once: use a new one
+  solution_transfer =
+    std::make_shared<SolutionTransfer<dim, GlobalVectorType>>(*dof_handler);
   solution_transfer->prepare_for_coarsening_and_refinement(*present_solution);
 
   for (unsigned int i = 0; i < previous_solutions->size(); ++i)
