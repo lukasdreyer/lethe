@@ -597,6 +597,18 @@ public:
                        const Mapping<dim>       &mapping);
 
   /**
+   * @brief enable_heat_transfer Enables the collection of the heat transfer
+   * data on a mesh that mixes cell types (hybrid mesh). The temperature is
+   * evaluated with the quadrature and mapping collections of the scratch, at
+   * the active FE index of the heat transfer cell, which is the one of the
+   * Navier-Stokes cell (HybridMesh::fe_index_of()).
+   *
+   * @param fe_collection The temperature element of each cell type
+   */
+  void
+  enable_heat_transfer(const hp::FECollection<dim> &fe_collection);
+
+  /**
    * @brief Reinitialize the content of the scratch for the heat transfer
    * auxiliary physic.
    *
@@ -978,6 +990,17 @@ public:
   std::vector<std::vector<Tensor<1, dim>>> previous_temperature_gradients;
   // This is stored as a shared_ptr because it is only instantiated when needed
   std::shared_ptr<FEValues<dim>> fe_values_temperature;
+  // On a hybrid mesh, the temperature element of each cell type and the
+  // FEValues of the temperature (instead of fe_values_temperature)
+  hp::FECollection<dim>              fe_collection_temperature;
+  std::shared_ptr<hp::FEValues<dim>> hp_fe_values_temperature;
+
+  /**
+   * @brief Sizes the temperature arrays for the present number of quadrature
+   * points.
+   */
+  void
+  allocate_heat_transfer();
 
   /**
    * Scratch component for the CahnHilliard auxiliary physics

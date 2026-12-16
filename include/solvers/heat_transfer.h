@@ -5,6 +5,7 @@
 #define lethe_heat_transfer_h
 
 #include <core/bdf.h>
+#include <core/hybrid_mesh.h>
 #include <core/simulation_control.h>
 #include <core/thermal_conductivity_model.h>
 #include <core/vector.h>
@@ -107,7 +108,29 @@ public:
     this->pcout << std::setprecision(simulation_control->get_log_precision())
                 << std::scientific;
 
-    if (simulation_parameters.mesh.simplex)
+    hybrid = simulation_parameters.mesh.hybrid;
+    if (hybrid)
+      {
+        // A mesh that mixes cell types: one finite element, mapping and
+        // quadrature per cell type, in hp collections with the same indices as
+        // those of the fluid dynamics (HybridMesh::fe_index_of())
+        check_hybrid_mesh_support();
+
+        const unsigned int degree =
+          simulation_parameters.fem_parameters.temperature_degree;
+        hybrid_collections =
+          HybridMesh::ScalarCollections<dim>(degree, degree + 1);
+
+        // The objects of the first cell type (the hypercube), for code that
+        // does not use the collections
+        fe                  = hybrid_collections.fe[0].clone();
+        temperature_mapping = std::make_shared<MappingFE<dim>>(*fe);
+        cell_quadrature     = std::make_shared<Quadrature<dim>>(
+          hybrid_collections.cell_quadrature[0]);
+        face_quadrature = std::make_shared<Quadrature<dim - 1>>(
+          hybrid_collections.face_quadrature_collections[0][0]);
+      }
+    else if (simulation_parameters.mesh.simplex)
       {
         // for simplex meshes
         fe = std::make_shared<FE_SimplexP<dim>>(
@@ -466,8 +489,7 @@ public:
   {
     return simulation_parameters.linear_solver.at(PhysicsID::heat_transfer)
                .rescale_residual_by_volume ?
-             std::sqrt(GridTools::volume(*this->triangulation,
-                                         *this->temperature_mapping)) :
+             std::sqrt(volume()) :
              1.;
   }
 
@@ -763,6 +785,58 @@ private:
    * @brief The base class for finite element.
    */
   std::shared_ptr<FiniteElement<dim>> fe;
+
+  // Whether the mesh is hybrid (mixes cell types), and then the finite
+  // element, mapping and quadratures of each cell type. fe,
+  // temperature_mapping, cell_quadrature and face_quadrature are those of the
+  // first cell type.
+  bool                               hybrid;
+  HybridMesh::ScalarCollections<dim> hybrid_collections;
+
+  /**
+   * @brief Throws if a feature that is not available on hybrid meshes yet is
+   * enabled. Called by the constructor on hybrid meshes.
+   */
+  void
+  check_hybrid_mesh_support() const;
+
+  /**
+   * @brief Returns the mapping as an hp collection: the mapping of each cell
+   * type on a hybrid mesh, otherwise temperature_mapping alone.
+   */
+  hp::MappingCollection<dim>
+  get_mapping_collection() const
+  {
+    if (hybrid)
+      return hybrid_collections.mapping;
+    return hp::MappingCollection<dim>(*temperature_mapping);
+  }
+
+  /**
+   * @brief Volume of the triangulation. On a hybrid mesh, it is integrated
+   * with the mapping and quadrature of each cell type (GridTools::volume()
+   * takes a single mapping), which requires the DoFs to be distributed.
+   */
+  double
+  volume() const;
+
+  /**
+   * @brief Adds the constraints of a Dirichlet (temperature) boundary
+   * condition. On a hybrid mesh, the mapping of each cell type is used.
+   */
+  void
+  add_dirichlet_constraints(const types::boundary_id   id,
+                            const Function<dim>       &function,
+                            AffineConstraints<double> &constraints);
+
+  /**
+   * @brief Creates the scratch data of the assembly: with the hp collections
+   * on a hybrid mesh, otherwise with the single finite element, mapping and
+   * quadratures.
+   */
+  HeatTransferScratchData<dim>
+  make_scratch_data(const DoFHandler<dim> &dof_handler_fluid,
+                    const double           delta_T_ref) const;
 
   /**
    * @brief Store some convergence data, such as residuals of the cg-method,

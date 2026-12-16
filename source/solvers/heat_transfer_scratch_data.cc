@@ -8,6 +8,25 @@
 #include <solvers/heat_transfer_scratch_data.h>
 #include <solvers/physical_properties_manager.h>
 
+#include <algorithm>
+
+namespace
+{
+  // The values computed by the FEValues of the temperature
+  inline UpdateFlags
+  temperature_update_flags()
+  {
+    return update_values | update_quadrature_points | update_JxW_values |
+           update_gradients | update_hessians;
+  }
+
+  inline UpdateFlags
+  temperature_face_update_flags()
+  {
+    return update_values | update_quadrature_points | update_JxW_values;
+  }
+} // namespace
+
 template <int dim>
 HeatTransferScratchData<dim>::HeatTransferScratchData(
   const PhysicalPropertiesManager &properties_manager,
@@ -17,21 +36,47 @@ HeatTransferScratchData<dim>::HeatTransferScratchData(
   const FiniteElement<dim>        &fe_fd,
   const Quadrature<dim - 1>       &face_quadrature,
   const double                     delta_T_ref)
+  : HeatTransferScratchData(properties_manager,
+                            hp::FECollection<dim>(fe_ht),
+                            hp::QCollection<dim>(quadrature),
+                            hp::MappingCollection<dim>(mapping),
+                            hp::FECollection<dim>(fe_fd),
+                            std::vector<hp::QCollection<dim - 1>>{
+                              hp::QCollection<dim - 1>(face_quadrature)},
+                            delta_T_ref)
+{}
+
+template <int dim>
+HeatTransferScratchData<dim>::HeatTransferScratchData(
+  const PhysicalPropertiesManager             &properties_manager,
+  const hp::FECollection<dim>                 &fe_ht,
+  const hp::QCollection<dim>                  &quadrature,
+  const hp::MappingCollection<dim>            &mapping,
+  const hp::FECollection<dim>                 &fe_fd,
+  const std::vector<hp::QCollection<dim - 1>> &face_quadratures,
+  const double                                 delta_T_ref)
   : properties_manager(properties_manager)
-  , fe_values_T(mapping,
-                fe_ht,
-                quadrature,
-                update_values | update_quadrature_points | update_JxW_values |
-                  update_gradients | update_hessians)
+  , fe_collection_ht(fe_ht)
+  , quadrature_collection(quadrature)
+  , mapping_collection(mapping)
+  , fe_collection_fd(fe_fd)
+  , face_quadrature_collections(face_quadratures)
+  , hp_fe_values_T(this->mapping_collection,
+                   this->fe_collection_ht,
+                   this->quadrature_collection,
+                   temperature_update_flags())
+  , fe_degree(fe_ht[0].degree)
   , global_delta_T_ref(delta_T_ref)
   , velocities(0)
   , pressure(dim)
-  , fe_values_fd(mapping, fe_fd, quadrature, update_values | update_gradients)
-  , fe_face_values_ht(mapping,
-                      fe_ht,
-                      face_quadrature,
-                      update_values | update_quadrature_points |
-                        update_JxW_values)
+  , hp_fe_values_fd(this->mapping_collection,
+                    this->fe_collection_fd,
+                    this->quadrature_collection,
+                    update_values | update_gradients)
+  , hp_fe_face_values_ht(this->mapping_collection,
+                         this->fe_collection_ht,
+                         this->face_quadrature_collections,
+                         temperature_face_update_flags())
 {
   // Check if value is positive.
   AssertThrow(delta_T_ref > 0,
@@ -40,45 +85,30 @@ HeatTransferScratchData<dim>::HeatTransferScratchData(
   gather_cls                   = false;
   gather_time_harmonic_maxwell = false;
 
+  // Sized for the first cell type; reinit() reallocates for other types.
+  this->n_q_points = this->quadrature_collection[0].size();
+  this->n_dofs     = this->fe_collection_ht[0].n_dofs_per_cell();
   allocate();
 }
 
 template <int dim>
 HeatTransferScratchData<dim>::HeatTransferScratchData(
   const HeatTransferScratchData<dim> &sd)
-  : properties_manager(sd.properties_manager)
-  , fe_values_T(sd.fe_values_T.get_mapping(),
-                sd.fe_values_T.get_fe(),
-                sd.fe_values_T.get_quadrature(),
-                update_values | update_quadrature_points | update_JxW_values |
-                  update_gradients | update_hessians)
-  , global_delta_T_ref(sd.global_delta_T_ref)
-  , velocities(0)
-  , pressure(dim)
-  , fe_values_fd(sd.fe_values_fd.get_mapping(),
-                 sd.fe_values_fd.get_fe(),
-                 sd.fe_values_fd.get_quadrature(),
-                 update_values | update_gradients)
-  , fe_face_values_ht(sd.fe_face_values_ht.get_mapping(),
-                      sd.fe_face_values_ht.get_fe(),
-                      sd.fe_face_values_ht.get_quadrature(),
-                      update_values | update_quadrature_points |
-                        update_JxW_values)
+  : HeatTransferScratchData(sd.properties_manager,
+                            sd.fe_collection_ht,
+                            sd.quadrature_collection,
+                            sd.mapping_collection,
+                            sd.fe_collection_fd,
+                            sd.face_quadrature_collections,
+                            sd.global_delta_T_ref)
 {
-  // Check if value is positive.
-  AssertThrow(sd.global_delta_T_ref > 0,
-              ExcMessage("Reference temperature is invalid (< 0)."));
-
-  gather_cls                   = sd.gather_cls;
-  gather_time_harmonic_maxwell = sd.gather_time_harmonic_maxwell;
-  allocate();
-  if (gather_cls)
+  if (sd.gather_cls)
     enable_cls(sd.fe_values_cls->get_fe(),
                sd.fe_values_cls->get_quadrature(),
                sd.fe_values_cls->get_mapping(),
                sd.filter);
 
-  if (gather_time_harmonic_maxwell)
+  if (sd.gather_time_harmonic_maxwell)
     enable_time_harmonic_maxwell(
       sd.fe_values_time_harmonic_maxwell->get_fe(),
       sd.fe_values_time_harmonic_maxwell->get_quadrature(),
@@ -89,9 +119,8 @@ template <int dim>
 void
 HeatTransferScratchData<dim>::allocate()
 {
-  // Initialize size of arrays
-  this->n_q_points = fe_values_T.get_quadrature().size();
-  this->n_dofs     = fe_values_T.get_fe().n_dofs_per_cell();
+  // Initialize size of arrays, for the number of quadrature points and degrees
+  // of freedom set by the caller (those of the present cell type)
 
   // Initialize arrays related to quadrature
   this->JxW.reinit(n_q_points);
@@ -135,17 +164,13 @@ HeatTransferScratchData<dim>::allocate()
   this->hess_phi_T.reinit(TableIndices<2>(n_q_points, n_dofs));
   this->laplacian_phi_T.reinit(TableIndices<2>(n_q_points, n_dofs));
 
-  // Physical properties
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::temperature, n_q_points));
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::temperature_p1, n_q_points));
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::temperature_p2, n_q_points));
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::shear_rate, n_q_points));
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::pressure, n_q_points));
+  // Physical properties. Assigned rather than inserted, since allocate() is
+  // called again when the number of quadrature points changes (hybrid meshes)
+  fields[field::temperature]    = std::vector<double>(n_q_points);
+  fields[field::temperature_p1] = std::vector<double>(n_q_points);
+  fields[field::temperature_p2] = std::vector<double>(n_q_points);
+  fields[field::shear_rate]     = std::vector<double>(n_q_points);
+  fields[field::pressure]       = std::vector<double>(n_q_points);
 }
 
 template <int dim>
@@ -158,46 +183,60 @@ HeatTransferScratchData<dim>::reinit(
   Function<dim>                                        *source_function)
 {
   material_id = cell->material_id();
-  this->fe_values_T.reinit(cell);
+  this->hp_fe_values_T.reinit(cell);
+  const FEValues<dim> &fe_values_T = this->fe_values_T();
 
-  quadrature_points = this->fe_values_T.get_quadrature_points();
-  auto &fe_T        = this->fe_values_T.get_fe();
+  // On a hybrid mesh, the number of quadrature points and degrees of freedom
+  // changes with the cell type. The CLS and time-harmonic Maxwell couplings
+  // are not available there, so their arrays keep their size.
+  if (fe_values_T.n_quadrature_points != this->n_q_points ||
+      fe_values_T.dofs_per_cell != this->n_dofs)
+    {
+      Assert(!gather_cls && !gather_time_harmonic_maxwell,
+             ExcNotImplemented());
+      this->n_q_points = fe_values_T.n_quadrature_points;
+      this->n_dofs     = fe_values_T.dofs_per_cell;
+      allocate();
+    }
+
+  quadrature_points = fe_values_T.get_quadrature_points();
+  auto &fe_T        = fe_values_T.get_fe();
 
   source_function->value_list(quadrature_points, source);
 
   // Compute cell diameter
   double cell_measure =
-    compute_cell_measure_with_JxW(this->fe_values_T.get_JxW_values());
+    compute_cell_measure_with_JxW(fe_values_T.get_JxW_values());
   this->cell_size = compute_cell_diameter<dim>(cell_measure, fe_T.degree);
 
   // Gather temperature (values, gradient and laplacian)
-  this->fe_values_T.get_function_values(current_solution,
+  fe_values_T.get_function_values(current_solution,
                                         this->present_temperature_values);
-  this->fe_values_T.get_function_gradients(current_solution,
+  fe_values_T.get_function_gradients(current_solution,
                                            this->temperature_gradients);
-  this->fe_values_T.get_function_laplacians(
+  fe_values_T.get_function_laplacians(
     current_solution, this->present_temperature_laplacians);
 
   // Gather previous temperature values
   for (unsigned int p = 0; p < previous_solutions.size(); ++p)
     {
-      this->fe_values_T.get_function_values(previous_solutions[p],
+      fe_values_T.get_function_values(previous_solutions[p],
                                             previous_temperature_values[p]);
 
-      this->fe_values_T.get_function_gradients(
+      fe_values_T.get_function_gradients(
         previous_solutions[p], previous_temperature_gradients[p]);
     }
 
   for (unsigned int q = 0; q < n_q_points; ++q)
     {
-      this->JxW[q] = this->fe_values_T.JxW(q);
+      this->JxW[q] = fe_values_T.JxW(q);
 
       for (unsigned int k = 0; k < n_dofs; ++k)
         {
           // Shape function
-          this->phi_T[q][k]           = this->fe_values_T.shape_value(k, q);
-          this->grad_phi_T[q][k]      = this->fe_values_T.shape_grad(k, q);
-          this->hess_phi_T[q][k]      = this->fe_values_T.shape_hessian(k, q);
+          this->phi_T[q][k]           = fe_values_T.shape_value(k, q);
+          this->grad_phi_T[q][k]      = fe_values_T.shape_grad(k, q);
+          this->hess_phi_T[q][k]      = fe_values_T.shape_hessian(k, q);
           this->laplacian_phi_T[q][k] = trace(this->hess_phi_T[q][k]);
         }
     }
@@ -211,8 +250,18 @@ HeatTransferScratchData<dim>::reinit(
     {
       n_faces          = cell->n_faces();
       is_boundary_face = std::vector<bool>(n_faces, false);
-      n_faces_q_points = fe_face_values_ht.get_quadrature().size();
       boundary_face_id = std::vector<unsigned int>(n_faces);
+
+      // The face rules of the cell type: one for all faces, or one per face
+      // (wedges and pyramids, whose faces have different types)
+      const hp::QCollection<dim - 1> &face_rules =
+        face_quadrature_collections[cell->active_fe_index()];
+      face_n_q_points.resize(n_faces);
+      for (const auto face : cell->face_indices())
+        face_n_q_points[face] =
+          face_rules[face_rules.size() == 1 ? 0 : face].size();
+      n_faces_q_points =
+        *std::max_element(face_n_q_points.begin(), face_n_q_points.end());
 
       face_JxW.reinit(TableIndices<2>(n_faces, n_faces_q_points));
 
@@ -228,18 +277,24 @@ HeatTransferScratchData<dim>::reinit(
           this->is_boundary_face[face] = cell->face(face)->at_boundary();
           if (this->is_boundary_face[face])
             {
-              fe_face_values_ht.reinit(cell, face);
+              hp_fe_face_values_ht.reinit(cell, face);
+              const FEFaceValues<dim> &fe_face_values_ht =
+                hp_fe_face_values_ht.get_present_fe_values();
+              AssertDimension(fe_face_values_ht.n_quadrature_points,
+                              face_n_q_points[face]);
               boundary_face_id[face] = cell->face(face)->boundary_id();
-              this->fe_face_values_ht.get_function_values(
+              this->temperature_face_value[face].resize(
+                face_n_q_points[face]);
+              fe_face_values_ht.get_function_values(
                 current_solution, this->temperature_face_value[face]);
 
-              for (unsigned int q = 0; q < n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < face_n_q_points[face]; ++q)
                 {
                   face_JxW[face][q] = fe_face_values_ht.JxW(q);
                   for (const unsigned int k : fe_face_values_ht.dof_indices())
                     {
                       this->phi_face_T[face][q][k] =
-                        this->fe_face_values_ht.shape_value(k, q);
+                        fe_face_values_ht.shape_value(k, q);
                     }
                 }
             }
@@ -255,13 +310,18 @@ HeatTransferScratchData<dim>::reinit_fluid_dynamics(
   const VectorType                                     &current_solution,
   const Parameters::ALE<dim>                           &ale)
 {
-  this->fe_values_fd.reinit(cell);
+  // The active FE index of the fluid dynamics cell is the one of the
+  // temperature cell, so that the quadrature is the same
+  this->hp_fe_values_fd.reinit(cell);
+  const FEValues<dim> &fe_values_fd =
+    this->hp_fe_values_fd.get_present_fe_values();
+  AssertDimension(fe_values_fd.n_quadrature_points, this->n_q_points);
 
-  this->fe_values_fd[velocities].get_function_values(current_solution,
-                                                     velocity_values);
+  fe_values_fd[velocities].get_function_values(current_solution,
+                                               velocity_values);
   if (!this->properties_manager.density_is_constant())
-    this->fe_values_fd[pressure].get_function_values(current_solution,
-                                                     pressure_values);
+    fe_values_fd[pressure].get_function_values(current_solution,
+                                               pressure_values);
 
   if (!ale.enabled())
     return;

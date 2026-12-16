@@ -17,6 +17,11 @@
 
 #include <deal.II/fe/fe_system.h>
 
+#include <deal.II/hp/fe_collection.h>
+#include <deal.II/hp/fe_values.h>
+#include <deal.II/hp/mapping_collection.h>
+#include <deal.II/hp/q_collection.h>
+
 using namespace dealii;
 
 /**
@@ -86,6 +91,51 @@ public:
    * @param sd The scratch data
    */
   HeatTransferScratchData(const HeatTransferScratchData<dim> &sd);
+
+  /**
+   * @brief Constructor for meshes that mix cell types (hybrid meshes): the
+   * finite elements, quadratures and mappings of each cell type, in hp
+   * collections indexed by the active FE index of a cell, which is the same in
+   * the DoFHandlers of the heat transfer and of the fluid dynamics
+   * (HybridMesh::fe_index_of()).
+   *
+   * The number of quadrature points and degrees of freedom (n_q_points,
+   * n_dofs) then depend on the cell: reinit() sets them, and reallocates the
+   * members, whenever the type of the cell changes. The coupling with the CLS
+   * and the time-harmonic Maxwell physics is not available with this
+   * constructor.
+   *
+   * @param fe_ht The temperature element of each cell type
+   *
+   * @param quadrature The cell quadrature of each cell type
+   *
+   * @param mapping The mapping of each cell type
+   *
+   * @param fe_fd The fluid dynamics element of each cell type
+   *
+   * @param face_quadratures For each cell type, one face quadrature for all
+   * faces, or one per face (wedges and pyramids)
+   *
+   * @param delta_T_ref Reference temperature difference
+   */
+  HeatTransferScratchData(
+    const PhysicalPropertiesManager             &properties_manager,
+    const hp::FECollection<dim>                 &fe_ht,
+    const hp::QCollection<dim>                  &quadrature,
+    const hp::MappingCollection<dim>            &mapping,
+    const hp::FECollection<dim>                 &fe_fd,
+    const std::vector<hp::QCollection<dim - 1>> &face_quadratures,
+    const double                                 delta_T_ref);
+
+  /**
+   * @brief The FEValues object of the temperature on the present cell (the
+   * one of its cell type), valid after reinit().
+   */
+  const FEValues<dim> &
+  fe_values_T() const
+  {
+    return hp_fe_values_T.get_present_fe_values();
+  }
 
   /** @brief Allocates the memory for the scratch.
    *
@@ -160,8 +210,8 @@ public:
   void
   reinit_velocity_gradient(const VectorType &current_solution)
   {
-    this->fe_values_fd[velocities].get_function_gradients(
-      current_solution, velocity_gradient_values);
+    this->hp_fe_values_fd.get_present_fe_values()[velocities]
+      .get_function_gradients(current_solution, velocity_gradient_values);
   }
 
   /**
@@ -303,7 +353,20 @@ public:
   std::vector<double> electric_permittivity_imag;
 
   // FEValues for the HT problem
-  FEValues<dim> fe_values_T;
+  // The finite elements, quadratures and mappings of the heat transfer and of
+  // the fluid dynamics, one entry per cell type (a single entry unless the
+  // mesh is hybrid). The hp::FEValues objects below refer to them.
+  hp::FECollection<dim>                 fe_collection_ht;
+  hp::QCollection<dim>                  quadrature_collection;
+  hp::MappingCollection<dim>            mapping_collection;
+  hp::FECollection<dim>                 fe_collection_fd;
+  std::vector<hp::QCollection<dim - 1>> face_quadrature_collections;
+
+  // FEValues of the temperature. After reinit(), the FEValues object of the
+  // present cell is fe_values_T().
+  hp::FEValues<dim> hp_fe_values_T;
+  // Degree of the temperature element
+  unsigned int fe_degree;
   unsigned int  n_dofs;
   unsigned int  n_q_points;
   double        cell_size;
@@ -367,7 +430,8 @@ public:
   const FEValuesExtractors::Vector velocities;
   const FEValuesExtractors::Scalar pressure;
   // This FEValues must be instantiated for the velocity
-  FEValues<dim>               fe_values_fd;
+  // Same active FE index as the temperature cell, hence same quadrature
+  hp::FEValues<dim>           hp_fe_values_fd;
   std::vector<Tensor<1, dim>> velocity_values;
   std::vector<Tensor<2, dim>> velocity_gradient_values;
   std::vector<double>         shear_rate_values;
@@ -375,11 +439,15 @@ public:
   std::vector<double> pressure_values;
 
   // Scratch for the face boundary condition
-  FEFaceValues<dim> fe_face_values_ht;
+  hp::FEFaceValues<dim> hp_fe_face_values_ht;
   Table<2, double>  face_JxW;
 
   unsigned int n_faces;
+  // Largest number of quadrature points over the faces of the present cell
   unsigned int n_faces_q_points;
+  // Number of quadrature points on each face of the present cell (differs
+  // between the triangular and quadrilateral faces of wedges and pyramids)
+  std::vector<unsigned int> face_n_q_points;
 
   // Is boundary cell indicator
   bool                      is_boundary_cell;

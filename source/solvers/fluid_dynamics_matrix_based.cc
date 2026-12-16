@@ -827,9 +827,14 @@ FluidDynamicsMatrixBased<dim>::assemble_system_matrix()
     {
       const DoFHandler<dim> &dof_handler_ht =
         this->multiphysics->get_dof_handler(PhysicsID::heat_transfer);
-      scratch_data.enable_heat_transfer(dof_handler_ht.get_fe(),
-                                        *this->cell_quadrature,
-                                        *this->get_mapping());
+      if (this->hybrid)
+        // The temperature element of each cell type, at the quadrature and
+        // mapping collections of the scratch
+        scratch_data.enable_heat_transfer(dof_handler_ht.get_fe_collection());
+      else
+        scratch_data.enable_heat_transfer(dof_handler_ht.get_fe(),
+                                          *this->cell_quadrature,
+                                          *this->get_mapping());
     }
 
   if (this->simulation_parameters.mortar_parameters.enable)
@@ -1074,9 +1079,14 @@ FluidDynamicsMatrixBased<dim>::assemble_system_rhs()
     {
       const DoFHandler<dim> &dof_handler_ht =
         this->multiphysics->get_dof_handler(PhysicsID::heat_transfer);
-      scratch_data.enable_heat_transfer(dof_handler_ht.get_fe(),
-                                        *this->cell_quadrature,
-                                        *this->get_mapping());
+      if (this->hybrid)
+        // The temperature element of each cell type, at the quadrature and
+        // mapping collections of the scratch
+        scratch_data.enable_heat_transfer(dof_handler_ht.get_fe_collection());
+      else
+        scratch_data.enable_heat_transfer(dof_handler_ht.get_fe(),
+                                          *this->cell_quadrature,
+                                          *this->get_mapping());
     }
 
   if (this->simulation_parameters.mortar_parameters.enable)

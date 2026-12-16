@@ -155,7 +155,7 @@ HeatTransferAssemblerCore<dim>::assemble_rhs(
       double alpha  = thermal_conductivity[q] / (rho_cp + DBL_MIN);
 
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       const auto velocity = scratch_data.velocity_values[q];
 
@@ -259,7 +259,7 @@ HeatTransferAssemblerBDF<dim>::assemble_matrix(
         }
 
       const double tau_ggls =
-        std::pow(h, scratch_data.fe_values_T.get_fe().degree + 1) / 6. /
+        std::pow(h, scratch_data.fe_degree + 1) / 6. /
         (rho_cp + DBL_MIN);
 
       for (unsigned int i = 0; i < n_dofs; ++i)
@@ -325,7 +325,7 @@ HeatTransferAssemblerBDF<dim>::assemble_rhs(
       const double rho_cp = density[q] * specific_heat[q];
 
       const double tau_ggls =
-        std::pow(h, scratch_data.fe_values_T.get_fe().degree + 1) / 6. /
+        std::pow(h, scratch_data.fe_degree + 1) / 6. /
         (rho_cp + DBL_MIN);
 
       temperature[0]          = scratch_data.present_temperature_values[q];
@@ -395,7 +395,7 @@ HeatTransferAssemblerRobinBC<dim>::assemble_matrix(
           Function<dim> &emissivity_function =
             *(this->boundary_conditions_ht.emissivity.at(
               scratch_data.boundary_face_id[f]));
-          for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+          for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
             {
               const double T_face = scratch_data.temperature_face_value[f][q];
               const double JxW    = scratch_data.face_JxW[f][q];
@@ -462,7 +462,7 @@ HeatTransferAssemblerRobinBC<dim>::assemble_rhs(
           Function<dim> &heat_flux_bc_function =
             *(this->boundary_conditions_ht.heat_flux_bc.at(
               scratch_data.boundary_face_id[f]));
-          for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+          for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
             {
               const double T_face = scratch_data.temperature_face_value[f][q];
               const double JxW    = scratch_data.face_JxW[f][q];
@@ -532,7 +532,7 @@ HeatTransferAssemblerViscousDissipation<dim>::assemble_rhs(
       const double dynamic_viscosity = dynamic_viscosity_vector[q];
 
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       const auto velocity_gradient_fd =
         scratch_data.velocity_gradient_values[q];
@@ -596,7 +596,7 @@ HeatTransferAssemblerViscousDissipationCLS<dim>::assemble_rhs(
       const double dynamic_viscosity = dynamic_viscosity_vector[q];
 
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       const auto velocity_gradient_fd =
         scratch_data.velocity_gradient_values[q];
@@ -770,7 +770,7 @@ HeatTransferAssemblerDCDDstabilization<dim>::assemble_rhs(
       double rho_cp = density[q] * specific_heat[q];
 
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       const auto velocity = scratch_data.velocity_values[q];
 
@@ -944,7 +944,7 @@ HeatTransferAssemblerLaserExponentialDecay<dim>::assemble_rhs(
               std::abs(quadrature_point_depth - laser_location_in_depth);
 
           // Store JxW in local variable for faster access
-          const double JxW = scratch_data.fe_values_T.JxW(q);
+          const double JxW = scratch_data.fe_values_T().JxW(q);
 
           // Calculate the strong residual for GLS stabilization
           const double laser_heat_source =
@@ -1040,7 +1040,7 @@ HeatTransferAssemblerLaserGaussianHeatFluxCLSInterface<dim>::assemble_rhs(
       for (unsigned int q = 0; q < n_q_points; ++q)
         {
           // Store JxW in local variable for faster access
-          const double JxW = scratch_data.fe_values_T.JxW(q);
+          const double JxW = scratch_data.fe_values_T().JxW(q);
 
           const double filtered_phase_gradient_value_q_norm =
             scratch_data.filtered_phase_gradient_values[q].norm();
@@ -1213,7 +1213,7 @@ HeatTransferAssemblerLaserExponentialDecayCLS<dim>::assemble_rhs(
               std::abs(quadrature_point_depth - laser_location_in_depth);
 
           // Store JxW in local variable for faster access
-          const double JxW = scratch_data.fe_values_T.JxW(q);
+          const double JxW = scratch_data.fe_values_T().JxW(q);
 
           const double filtered_phase_value_q =
             scratch_data.filtered_phase_values[q];
@@ -1333,7 +1333,7 @@ HeatTransferAssemblerLaserUniformHeatFluxCLSInterface<dim>::assemble_rhs(
             }
 
           // Store JxW in local variable for faster access
-          const double JxW = scratch_data.fe_values_T.JxW(q);
+          const double JxW = scratch_data.fe_values_T().JxW(q);
 
           const double filtered_phase_gradient_value_q_norm =
             scratch_data.filtered_phase_gradient_values[q].norm();
@@ -1402,7 +1402,7 @@ HeatTransferAssemblerFreeSurfaceRadiationCLS<dim>::assemble_matrix(
       const Tensor<1, dim> filtered_phase_gradient_q =
         scratch_data.filtered_phase_gradient_values[q];
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       // Update the strong Jacobian with the radiation sink contribution
       for (unsigned int j = 0; j < n_dofs; ++j)
@@ -1465,7 +1465,7 @@ HeatTransferAssemblerFreeSurfaceRadiationCLS<dim>::assemble_rhs(
       const Tensor<1, dim> filtered_phase_gradient_q =
         scratch_data.filtered_phase_gradient_values[q];
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       const double radiation_sink =
         filtered_phase_gradient_q.norm() * Stefan_Boltzmann_constant *
@@ -1526,7 +1526,7 @@ HeatTransferAssemblerCLSEvaporation<dim>::assemble_matrix(
         scratch_data.filtered_phase_gradient_values[q];
 
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       // Update the strong Jacobian with the evaporation sink contribution
       for (unsigned int j = 0; j < n_dofs; ++j)
@@ -1578,7 +1578,7 @@ HeatTransferAssemblerCLSEvaporation<dim>::assemble_rhs(
       const Tensor<1, dim> filtered_phase_gradient_q =
         scratch_data.filtered_phase_gradient_values[q];
       // Store JxW in local variable for faster access
-      const double JxW = scratch_data.fe_values_T.JxW(q);
+      const double JxW = scratch_data.fe_values_T().JxW(q);
 
       const double evaporation_sink =
         filtered_phase_gradient_q.norm() * evaporative_heat_flux;

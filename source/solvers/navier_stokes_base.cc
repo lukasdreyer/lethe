@@ -96,18 +96,22 @@ NavierStokesBase<dim, VectorType, DofsType>::NavierStokesBase(
       AssertThrow(!p_nsparam.mortar_parameters.enable,
                   ExcMessage(
                     "The mortar method is not supported for hybrid meshes."));
-      // Of the auxiliary physics, only the tracer has hp collections so far.
-      // The tracer is advected by the velocity and does not act back on the
-      // flow.
+      // Of the auxiliary physics, only the tracer and the heat transfer have
+      // hp collections so far. The tracer is advected by the velocity and does
+      // not act back on the flow; the temperature can (buoyancy,
+      // temperature-dependent properties, phase change).
       AssertThrow(
-        !p_nsparam.multiphysics.heat_transfer &&
-          !p_nsparam.multiphysics.CLS &&
-          !p_nsparam.multiphysics.cahn_hilliard &&
+        !p_nsparam.multiphysics.CLS && !p_nsparam.multiphysics.cahn_hilliard &&
           !p_nsparam.multiphysics.electromagnetics &&
           !p_nsparam.multiphysics.continuum_solid_dynamics &&
           !p_nsparam.multiphysics.qmom,
         ExcMessage("Hybrid meshes are only supported for the Navier-Stokes "
-                   "equations alone or with the tracer so far."));
+                   "equations alone or with the tracer and the heat transfer "
+                   "so far."));
+      // The stasis constraints evaluate the temperature with a single FEValues
+      AssertThrow(!p_nsparam.constrain_solid_domain.enable,
+                  ExcMessage("Constraining solid domains is not supported yet "
+                             "for hybrid meshes."));
 
       // VectorTools::compute_no_normal_flux_constraints() takes a single
       // mapping, and periodicity is not available with t8code

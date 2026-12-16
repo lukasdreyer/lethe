@@ -439,14 +439,7 @@ HeatTransfer<dim>::assemble_system_matrix()
 
   const double delta_T_ref = calculate_delta_T_ref(1.);
 
-  auto scratch_data = HeatTransferScratchData<dim>(
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->temperature_mapping,
-    dof_handler_fluid.get_fe(),
-    *this->face_quadrature,
-    delta_T_ref);
+  auto scratch_data = make_scratch_data(dof_handler_fluid, delta_T_ref);
 
   if (this->simulation_parameters.multiphysics.CLS)
     {
@@ -596,6 +589,8 @@ HeatTransfer<dim>::assemble_local_system_matrix(
 
   scratch_data.calculate_physical_properties();
 
+  // On a hybrid mesh, the size of the local system changes with the cell type
+  copy_data.resize(scratch_data.n_dofs, scratch_data.n_q_points);
   copy_data.reset();
 
   for (auto &assembler : this->assemblers)
@@ -636,14 +631,7 @@ HeatTransfer<dim>::assemble_system_rhs()
 
   const double delta_T_ref = calculate_delta_T_ref(1.);
 
-  auto scratch_data = HeatTransferScratchData<dim>(
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->temperature_mapping,
-    dof_handler_fluid.get_fe(),
-    *this->face_quadrature,
-    delta_T_ref);
+  auto scratch_data = make_scratch_data(dof_handler_fluid, delta_T_ref);
 
   if (this->simulation_parameters.multiphysics.CLS)
     {
@@ -797,6 +785,8 @@ HeatTransfer<dim>::assemble_local_system_rhs(
 
   scratch_data.calculate_physical_properties();
 
+  // On a hybrid mesh, the size of the local system changes with the cell type
+  copy_data.resize(scratch_data.n_dofs, scratch_data.n_q_points);
   copy_data.reset();
 
   for (auto &assembler : this->assemblers)
@@ -972,16 +962,22 @@ HeatTransfer<dim>::calculate_L2_error()
 {
   auto mpi_communicator = triangulation->get_mpi_communicator();
 
-  FEValues<dim> fe_values(*this->temperature_mapping,
-                          *fe,
-                          *this->cell_quadrature,
-                          update_values | update_gradients |
-                            update_quadrature_points | update_JxW_values);
+  // One FEValues object per cell type on a hybrid mesh
+  const hp::QCollection<dim> quadrature_collection =
+    hybrid ? hybrid_collections.cell_quadrature :
+             hp::QCollection<dim>(*this->cell_quadrature);
+  // hp::FEValues keeps a pointer to the mapping collection: keep it alive
+  const hp::MappingCollection<dim> mapping_collection =
+    get_mapping_collection();
+  hp::FEValues<dim> hp_fe_values(mapping_collection,
+                                 dof_handler->get_fe_collection(),
+                                 quadrature_collection,
+                                 update_values | update_gradients |
+                                   update_quadrature_points |
+                                   update_JxW_values);
 
-  const unsigned int n_q_points = this->cell_quadrature->size();
-
-  std::vector<double> q_exact_solution(n_q_points);
-  std::vector<double> q_scalar_values(n_q_points);
+  std::vector<double> q_exact_solution;
+  std::vector<double> q_scalar_values;
 
   auto &exact_solution = simulation_parameters.analytical_solution->temperature;
   exact_solution.set_time(simulation_control->get_current_time());
@@ -992,7 +988,11 @@ HeatTransfer<dim>::calculate_L2_error()
     {
       if (cell->is_locally_owned())
         {
-          fe_values.reinit(cell);
+          hp_fe_values.reinit(cell);
+          const FEValues<dim> &fe_values = hp_fe_values.get_present_fe_values();
+          const unsigned int   n_q_points = fe_values.n_quadrature_points;
+          q_exact_solution.resize(n_q_points);
+          q_scalar_values.resize(n_q_points);
           fe_values.get_function_values(*present_solution, q_scalar_values);
 
           // Get the exact solution at all gauss points
@@ -1351,14 +1351,25 @@ HeatTransfer<dim>::compute_kelly(
   dealii::Vector<float> &estimated_error_per_cell,
   const ComponentMask   &component_mask)
 {
-  KellyErrorEstimator<dim>::estimate(
-    *this->temperature_mapping,
-    *this->dof_handler,
-    *this->face_quadrature,
-    typename std::map<types::boundary_id, const Function<dim, double> *>(),
-    *this->present_solution,
-    estimated_error_per_cell,
-    component_mask);
+  if (hybrid)
+    // Each side of a face integrates with the face rule of its own cell type
+    KellyErrorEstimator<dim>::estimate(
+      hybrid_collections.mapping,
+      *this->dof_handler,
+      hybrid_collections.face_quadrature_collections,
+      typename std::map<types::boundary_id, const Function<dim, double> *>(),
+      *this->present_solution,
+      estimated_error_per_cell,
+      component_mask);
+  else
+    KellyErrorEstimator<dim>::estimate(
+      *this->temperature_mapping,
+      *this->dof_handler,
+      *this->face_quadrature,
+      typename std::map<types::boundary_id, const Function<dim, double> *>(),
+      *this->present_solution,
+      estimated_error_per_cell,
+      component_mask);
 }
 
 template <int dim>
@@ -1547,12 +1558,120 @@ HeatTransfer<dim>::read_checkpoint(const std::string &checkpoint_slot_label)
 
 template <int dim>
 void
+HeatTransfer<dim>::check_hybrid_mesh_support() const
+{
+  const auto &pp = simulation_parameters.post_processing;
+  AssertThrow(!simulation_parameters.multiphysics.CLS &&
+                !simulation_parameters.multiphysics.electromagnetics,
+              ExcMessage("The coupling of the heat transfer with the CLS and "
+                         "the electromagnetics is not available on hybrid "
+                         "meshes yet."));
+  AssertThrow(simulation_parameters.nitsche->number_solids == 0,
+              ExcMessage("The Nitsche immersed boundaries are not available "
+                         "on hybrid meshes."));
+  AssertThrow(
+    !pp.calculate_temperature_statistics && !pp.calculate_heat_flux &&
+      !pp.calculate_algebraic_melt_volume &&
+      !pp.calculate_geometric_melt_volume &&
+      !pp.calculate_average_temp_and_hf &&
+      !pp.isocontour_bounding_boxes.ids_and_isocontours_per_variable.contains(
+        Variable::temperature) &&
+      !pp.probing_points.probing_points_per_variable.contains(
+        Variable::temperature),
+    ExcMessage("On hybrid meshes, only the error with respect to an "
+               "analytical solution is available as heat transfer "
+               "postprocessing so far."));
+  // Periodicity is not available with t8code
+  for (const auto &[id, type] :
+       simulation_parameters.boundary_conditions_ht.type)
+    AssertThrow(type != BoundaryConditions::HeatTransferBoundaryType::periodic,
+                ExcMessage("Periodic boundary conditions are not available on "
+                           "hybrid meshes (heat transfer boundary id " +
+                           std::to_string(id) + ")."));
+}
+
+template <int dim>
+double
+HeatTransfer<dim>::volume() const
+{
+  if (!hybrid)
+    return GridTools::volume(*this->triangulation, *this->temperature_mapping);
+
+  hp::FEValues<dim> hp_fe_values(hybrid_collections.mapping,
+                                 hybrid_collections.fe,
+                                 hybrid_collections.cell_quadrature,
+                                 update_JxW_values);
+  double            local_volume = 0;
+  for (const auto &cell : dof_handler->active_cell_iterators())
+    if (cell->is_locally_owned())
+      {
+        hp_fe_values.reinit(cell);
+        for (const double JxW :
+             hp_fe_values.get_present_fe_values().get_JxW_values())
+          local_volume += JxW;
+      }
+  return Utilities::MPI::sum(local_volume,
+                             triangulation->get_mpi_communicator());
+}
+
+template <int dim>
+void
+HeatTransfer<dim>::add_dirichlet_constraints(
+  const types::boundary_id   id,
+  const Function<dim>       &function,
+  AffineConstraints<double> &constraints)
+{
+  if (hybrid)
+    VectorTools::interpolate_boundary_values(
+      hybrid_collections.mapping, *this->dof_handler, id, function,
+      constraints);
+  else
+    VectorTools::interpolate_boundary_values(*this->dof_handler,
+                                             id,
+                                             function,
+                                             constraints);
+}
+
+template <int dim>
+HeatTransferScratchData<dim>
+HeatTransfer<dim>::make_scratch_data(const DoFHandler<dim> &dof_handler_fluid,
+                                     const double           delta_T_ref) const
+{
+  // On a hybrid mesh, the fluid dynamics DoFHandler has the same FE indices
+  if (hybrid)
+    return HeatTransferScratchData<dim>(
+      this->simulation_parameters.physical_properties_manager,
+      hybrid_collections.fe,
+      hybrid_collections.cell_quadrature,
+      hybrid_collections.mapping,
+      dof_handler_fluid.get_fe_collection(),
+      hybrid_collections.face_quadrature_collections,
+      delta_T_ref);
+  return HeatTransferScratchData<dim>(
+    this->simulation_parameters.physical_properties_manager,
+    *this->fe,
+    *this->cell_quadrature,
+    *this->temperature_mapping,
+    dof_handler_fluid.get_fe(),
+    *this->face_quadrature,
+    delta_T_ref);
+}
+
+template <int dim>
+void
 HeatTransfer<dim>::setup_dofs()
 {
   verify_consistency_of_boundary_conditions();
 
   // Proceed with setting up the DoFs
-  dof_handler->distribute_dofs(*fe);
+  if (hybrid)
+    {
+      // One finite element per cell type
+      HybridMesh::set_active_fe_indices(*dof_handler);
+      dof_handler->distribute_dofs(hybrid_collections.fe);
+    }
+  else
+    dof_handler->distribute_dofs(*fe);
   DoFRenumbering::Cuthill_McKee(*this->dof_handler);
 
   auto mpi_communicator = triangulation->get_mpi_communicator();
@@ -1592,8 +1711,7 @@ HeatTransfer<dim>::setup_dofs()
         // Dirichlet condition : imposed temperature at i_bc
         if (type == BoundaryConditions::HeatTransferBoundaryType::temperature)
           {
-            VectorTools::interpolate_boundary_values(
-              *this->dof_handler,
+            add_dirichlet_constraints(
               id,
               *this->simulation_parameters.boundary_conditions_ht
                  .dirichlet_value.at(id),
@@ -1638,11 +1756,9 @@ HeatTransfer<dim>::setup_dofs()
       {
         if (type == BoundaryConditions::HeatTransferBoundaryType::temperature)
           {
-            VectorTools::interpolate_boundary_values(
-              *this->dof_handler,
-              id,
-              Functions::ZeroFunction<dim>(),
-              zero_constraints);
+            add_dirichlet_constraints(id,
+                                      Functions::ZeroFunction<dim>(),
+                                      zero_constraints);
           }
         if (type == BoundaryConditions::HeatTransferBoundaryType::periodic)
           {
@@ -1731,8 +1847,7 @@ HeatTransfer<dim>::update_boundary_conditions()
       // Dirichlet condition : imposed temperature at i_bc
       if (type == BoundaryConditions::HeatTransferBoundaryType::temperature)
         {
-          VectorTools::interpolate_boundary_values(
-            *this->dof_handler,
+          add_dirichlet_constraints(
             id,
             *this->simulation_parameters.boundary_conditions_ht.dirichlet_value
                .at(id),
@@ -1757,7 +1872,7 @@ template <int dim>
 void
 HeatTransfer<dim>::set_initial_conditions()
 {
-  VectorTools::interpolate(*this->temperature_mapping,
+  VectorTools::interpolate(get_mapping_collection(),
                            *dof_handler,
                            simulation_parameters.initial_condition->temperature,
                            newton_update);

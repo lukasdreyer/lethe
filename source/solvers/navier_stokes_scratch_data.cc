@@ -154,9 +154,14 @@ NavierStokesScratchData<dim>::NavierStokesScratchData(
     enable_particle_fluid_interactions(sd.max_number_of_particles_per_cell,
                                        sd.interpolated_void_fraction);
   if (sd.gather_temperature)
-    enable_heat_transfer(sd.fe_values_temperature->get_fe(),
-                         sd.fe_values_temperature->get_quadrature(),
-                         sd.fe_values_temperature->get_mapping());
+    {
+      if (sd.hp_fe_values_temperature)
+        enable_heat_transfer(sd.fe_collection_temperature);
+      else
+        enable_heat_transfer(sd.fe_values_temperature->get_fe(),
+                             sd.fe_values_temperature->get_quadrature(),
+                             sd.fe_values_temperature->get_mapping());
+    }
   if (sd.gather_cahn_hilliard)
     enable_cahn_hilliard(sd.fe_values_cahn_hilliard->get_fe(),
                          sd.fe_values_cahn_hilliard->get_quadrature(),
@@ -1089,6 +1094,30 @@ NavierStokesScratchData<dim>::enable_heat_transfer(
   fe_values_temperature = std::make_shared<FEValues<dim>>(
     mapping, fe, quadrature, update_values | update_gradients);
 
+  allocate_heat_transfer();
+}
+
+template <int dim>
+void
+NavierStokesScratchData<dim>::enable_heat_transfer(
+  const hp::FECollection<dim> &fe_collection)
+{
+  gather_temperature        = true;
+  // hp::FECollection has no copy assignment: copy, then move.
+  fe_collection_temperature = hp::FECollection<dim>(fe_collection);
+  hp_fe_values_temperature =
+    std::make_shared<hp::FEValues<dim>>(this->mapping_collection,
+                                        this->fe_collection_temperature,
+                                        this->quadrature_collection,
+                                        update_values | update_gradients);
+
+  allocate_heat_transfer();
+}
+
+template <int dim>
+void
+NavierStokesScratchData<dim>::allocate_heat_transfer()
+{
   temperature_values = std::vector<double>(this->n_q_points);
   previous_temperature_values =
     std::vector<std::vector<double>>(maximum_number_of_previous_solutions(),
@@ -1097,8 +1126,9 @@ NavierStokesScratchData<dim>::enable_heat_transfer(
   previous_temperature_gradients = std::vector<std::vector<Tensor<1, dim>>>(
     maximum_number_of_previous_solutions(),
     std::vector<Tensor<1, dim>>(this->n_q_points));
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::temperature, n_q_points));
+  // Assigned rather than inserted, since this is called again when the number
+  // of quadrature points changes (hybrid meshes)
+  fields[field::temperature] = std::vector<double>(n_q_points);
 }
 
 
@@ -1110,15 +1140,30 @@ NavierStokesScratchData<dim>::reinit_heat_transfer(
   const VectorType                                     &current_solution,
   const std::vector<VectorType>                        &previous_solutions)
 {
-  this->fe_values_temperature->reinit(cell);
+  const FEValues<dim> *fe_values_T_ptr = nullptr;
+  if (hp_fe_values_temperature)
+    {
+      // Hybrid mesh: the FEValues of the cell type, at the quadrature of the
+      // Navier-Stokes cell, whose size reinit() has set
+      hp_fe_values_temperature->reinit(cell);
+      fe_values_T_ptr = &hp_fe_values_temperature->get_present_fe_values();
+      AssertDimension(fe_values_T_ptr->n_quadrature_points, this->n_q_points);
+      if (temperature_values.size() != this->n_q_points)
+        allocate_heat_transfer();
+    }
+  else
+    {
+      fe_values_temperature->reinit(cell);
+      fe_values_T_ptr = fe_values_temperature.get();
+    }
+  const FEValues<dim> &fe_values_T = *fe_values_T_ptr;
 
   // Gather temperature
-  this->fe_values_temperature->get_function_values(current_solution,
-                                                   this->temperature_values);
+  fe_values_T.get_function_values(current_solution, this->temperature_values);
 
   // Gather temperature gradient
-  this->fe_values_temperature->get_function_gradients(
-    current_solution, this->temperature_gradients);
+  fe_values_T.get_function_gradients(current_solution,
+                                     this->temperature_gradients);
 
   // Extrapolate temperature and temperature gradient to t+dt using the BDF
   // if the simulation is transient
@@ -1128,9 +1173,9 @@ NavierStokesScratchData<dim>::reinit_heat_transfer(
       // Gather previous temperature and temperature gradient values
       for (unsigned int p = 0; p < previous_solutions.size(); ++p)
         {
-          fe_values_temperature->get_function_values(
-            previous_solutions[p], this->previous_temperature_values[p]);
-          fe_values_temperature->get_function_gradients(
+          fe_values_T.get_function_values(previous_solutions[p],
+                                          this->previous_temperature_values[p]);
+          fe_values_T.get_function_gradients(
             previous_solutions[p], this->previous_temperature_gradients[p]);
         }
       // Extrapolate temperature and temperature gradient
