@@ -2157,7 +2157,7 @@ PressureBoundaryCondition<dim>::assemble_rhs(
               BoundaryConditions::FluidDynamicsBoundaryType::pressure)
             {
               // Assemble the rhs of the BC
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
                   prescribed_pressure_values[f][q] =
@@ -2166,7 +2166,7 @@ PressureBoundaryCondition<dim>::assemble_rhs(
                   gn_bc[f][q] = -prescribed_pressure_values[f][q] *
                                 scratch_data.face_normal[f][q];
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       local_rhs(i) -=
                         -scratch_data.face_phi_u[f][q][i] * (gn_bc[f][q]) * JxW;
@@ -2229,7 +2229,7 @@ NeumannTractionBoundaryCondition<dim>::assemble_rhs(
               BoundaryConditions::FluidDynamicsBoundaryType::neumann_traction)
             {
               // Assemble the rhs of the BC
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
 
@@ -2252,7 +2252,7 @@ NeumannTractionBoundaryCondition<dim>::assemble_rhs(
                           scratch_data.face_quadrature_points[f][q], 2);
 
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       local_rhs(i) -= -scratch_data.face_phi_u[f][q][i] *
                                       (traction_vec_data[f][q]) * JxW;
@@ -2288,7 +2288,7 @@ WeakDirichletBoundaryCondition<dim>::assemble_matrix(
     std::vector<std::vector<Tensor<1, dim>>>(scratch_data.n_faces,
                                              std::vector<Tensor<1, dim>>(
                                                scratch_data.n_faces_q_points));
-  const FiniteElement<dim> &fe = scratch_data.fe_face_values.get_fe();
+  const FiniteElement<dim> &fe = scratch_data.get_present_fe_values().get_fe();
 
   const double penalty_parameter =
     1. / std::pow(scratch_data.cell_size, fe.degree + 1);
@@ -2309,17 +2309,17 @@ WeakDirichletBoundaryCondition<dim>::assemble_matrix(
               const double beta = boundary_conditions.beta.at(boundary_id);
 
               // Assemble the matrix of the BC
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       const auto comp_i = fe.system_to_component_index(i).first;
                       if (comp_i < dim)
                         {
                           for (const unsigned int j :
-                               scratch_data.fe_face_values.dof_indices())
+                               scratch_data.get_present_fe_values().dof_indices())
                             {
                               const auto comp_j =
                                 fe.system_to_component_index(j).first;
@@ -2378,7 +2378,7 @@ WeakDirichletBoundaryCondition<dim>::assemble_rhs(
                                              std::vector<Tensor<1, dim>>(
                                                scratch_data.n_faces_q_points));
 
-  const FiniteElement<dim> &fe = scratch_data.fe_face_values.get_fe();
+  const FiniteElement<dim> &fe = scratch_data.get_present_fe_values().get_fe();
 
   const double penalty_parameter =
     1. / std::pow(scratch_data.cell_size, fe.degree + 1);
@@ -2402,7 +2402,7 @@ WeakDirichletBoundaryCondition<dim>::assemble_rhs(
                 &boundary_conditions.navier_stokes_functions.at(boundary_id)->v,
                 &boundary_conditions.navier_stokes_functions.at(boundary_id)
                    ->w);
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
                   for (int d = 0; d < dim; ++d)
@@ -2411,7 +2411,7 @@ WeakDirichletBoundaryCondition<dim>::assemble_rhs(
                         scratch_data.face_quadrature_points[f][q], d);
                     }
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       const auto comp_i = fe.system_to_component_index(i).first;
                       if (comp_i < dim)
@@ -2471,7 +2471,7 @@ PartialSlipDirichletBoundaryCondition<dim>::assemble_matrix(
     std::vector<std::vector<Tensor<1, dim>>>(scratch_data.n_faces,
                                              std::vector<Tensor<1, dim>>(
                                                scratch_data.n_faces_q_points));
-  const FiniteElement<dim> &fe = scratch_data.fe_face_values.get_fe();
+  const FiniteElement<dim> &fe = scratch_data.get_present_fe_values().get_fe();
 
   const double penalty_parameter =
     1. / std::pow(scratch_data.cell_size, fe.degree + 1);
@@ -2496,17 +2496,17 @@ PartialSlipDirichletBoundaryCondition<dim>::assemble_matrix(
                 kinematic_viscosity / boundary_layer_thickness;
 
               // Assemble the matrix of the BC
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       const auto comp_i = fe.system_to_component_index(i).first;
                       if (comp_i < dim)
                         {
                           for (const unsigned int j :
-                               scratch_data.fe_face_values.dof_indices())
+                               scratch_data.get_present_fe_values().dof_indices())
                             {
                               const auto comp_j =
                                 fe.system_to_component_index(j).first;
@@ -2591,7 +2591,7 @@ PartialSlipDirichletBoundaryCondition<dim>::assemble_rhs(
                                              std::vector<Tensor<1, dim>>(
                                                scratch_data.n_faces_q_points));
 
-  const FiniteElement<dim> &fe = scratch_data.fe_face_values.get_fe();
+  const FiniteElement<dim> &fe = scratch_data.get_present_fe_values().get_fe();
 
   const double penalty_parameter =
     1. / std::pow(scratch_data.cell_size, fe.degree + 1);
@@ -2619,7 +2619,7 @@ PartialSlipDirichletBoundaryCondition<dim>::assemble_rhs(
                 &boundary_conditions.navier_stokes_functions.at(boundary_id)->v,
                 &boundary_conditions.navier_stokes_functions.at(boundary_id)
                    ->w);
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
                   for (int d = 0; d < dim; ++d)
@@ -2628,7 +2628,7 @@ PartialSlipDirichletBoundaryCondition<dim>::assemble_rhs(
                         scratch_data.face_quadrature_points[f][q], d);
                     }
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       const auto comp_i = fe.system_to_component_index(i).first;
                       if (comp_i < dim)
@@ -2697,7 +2697,7 @@ OutletBoundaryCondition<dim>::assemble_matrix(
   if (!scratch_data.is_boundary_cell)
     return;
 
-  const FiniteElement<dim> &fe = scratch_data.fe_face_values.get_fe();
+  const FiniteElement<dim> &fe = scratch_data.get_present_fe_values().get_fe();
 
   const double penalty_parameter =
     1. / std::pow(scratch_data.cell_size, fe.degree + 1);
@@ -2718,11 +2718,11 @@ OutletBoundaryCondition<dim>::assemble_matrix(
               const double beta = boundary_conditions.beta.at(boundary_id);
 
               // Assemble the matrix of the BC
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       double normal_outflux =
                         std::min(0.,
@@ -2733,7 +2733,7 @@ OutletBoundaryCondition<dim>::assemble_matrix(
                       if (comp_i < dim)
                         {
                           for (const unsigned int j :
-                               scratch_data.fe_face_values.dof_indices())
+                               scratch_data.get_present_fe_values().dof_indices())
                             {
                               const auto comp_j =
                                 fe.system_to_component_index(j).first;
@@ -2765,7 +2765,7 @@ OutletBoundaryCondition<dim>::assemble_rhs(
   if (!scratch_data.is_boundary_cell)
     return;
 
-  const FiniteElement<dim> &fe = scratch_data.fe_face_values.get_fe();
+  const FiniteElement<dim> &fe = scratch_data.get_present_fe_values().get_fe();
 
   const double penalty_parameter =
     1. / std::pow(scratch_data.cell_size, fe.degree + 1);
@@ -2786,11 +2786,11 @@ OutletBoundaryCondition<dim>::assemble_rhs(
             {
               const double beta = boundary_conditions.beta.at(boundary_id);
 
-              for (unsigned int q = 0; q < scratch_data.n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < scratch_data.face_n_q_points[f]; ++q)
                 {
                   const double JxW = scratch_data.face_JxW[f][q];
                   for (const unsigned int i :
-                       scratch_data.fe_face_values.dof_indices())
+                       scratch_data.get_present_fe_values().dof_indices())
                     {
                       // Calculate beta term depending on the
                       // value of  u*n. If it is positive (outgoing

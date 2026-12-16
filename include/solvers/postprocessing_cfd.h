@@ -12,6 +12,9 @@
 
 #include <deal.II/dofs/dof_handler.h>
 
+#include <deal.II/hp/mapping_collection.h>
+#include <deal.II/hp/q_collection.h>
+
 /**
  * @brief Calculate the pressure drop and total pressure drop between two boundaries.
  * The pressure drop thus calculated has units of Length^2/Time^2.
@@ -63,6 +66,19 @@ calculate_CFL(const DoFHandler<dim> &dof_handler,
               const double           time_step,
               const Quadrature<dim> &quadrature_formula,
               const Mapping<dim>    &mapping);
+
+/**
+ * @brief Same as above, for meshes that mix cell types (hybrid meshes) or
+ * DoFHandlers with several finite elements: the quadrature and mapping of each
+ * finite element of the DoFHandler.
+ */
+template <int dim, typename VectorType>
+double
+calculate_CFL(const DoFHandler<dim>            &dof_handler,
+              const VectorType                 &evaluation_point,
+              const double                      time_step,
+              const hp::QCollection<dim>       &quadrature_collection,
+              const hp::MappingCollection<dim> &mapping_collection);
 
 /**
  * @brief Calculate the average enstrophy in the simulation domain.
@@ -207,6 +223,27 @@ calculate_forces(const DoFHandler<dim>           &dof_handler,
                  const Quadrature<dim - 1> &face_quadrature_formula,
                  const Mapping<dim>        &mapping);
 
+/**
+ * @brief Same as above, for meshes that mix cell types (hybrid meshes) or
+ * DoFHandlers with several finite elements: the face quadrature and mapping of
+ * each finite element of the DoFHandler.
+ *
+ * @param face_quadrature_collections For each finite element, one face
+ * quadrature for all faces, or one per face (wedges and pyramids)
+ *
+ * @param mapping_collection The mapping of each finite element
+ */
+template <int dim, typename VectorType>
+std::vector<std::map<types::boundary_id, Tensor<1, dim>>>
+calculate_forces(
+  const DoFHandler<dim>           &dof_handler,
+  const VectorType                &evaluation_point,
+  const PhysicalPropertiesManager &properties_manager,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<dim>
+                                              &boundary_conditions,
+  const std::vector<hp::QCollection<dim - 1>> &face_quadrature_collections,
+  const hp::MappingCollection<dim>            &mapping_collection);
+
 
 /**
  * @brief Calculates the torques due to the fluid motion on every boundary conditions.
@@ -265,6 +302,19 @@ calculate_L2_error(const DoFHandler<dim> &dof_handler,
                    const Function<dim>   *exact_solution,
                    const Quadrature<dim> &quadrature_formula,
                    const Mapping<dim>    &mapping);
+
+/**
+ * @brief Same as above, for meshes that mix cell types (hybrid meshes) or
+ * DoFHandlers with several finite elements: the quadrature and mapping of each
+ * finite element of the DoFHandler.
+ */
+template <int dim, typename VectorType>
+std::pair<double, double>
+calculate_L2_error(const DoFHandler<dim>            &dof_handler,
+                   const VectorType                 &evaluation_point,
+                   const Function<dim>              *exact_solution,
+                   const hp::QCollection<dim>       &quadrature_collection,
+                   const hp::MappingCollection<dim> &mapping_collection);
 
 /**
  * @brief Calculates the volumetric flow

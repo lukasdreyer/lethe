@@ -11,6 +11,24 @@
 
 #include <cfloat>
 
+namespace
+{
+  // The values computed by the FEValues and FEFaceValues of the scratch
+  inline UpdateFlags
+  cell_update_flags()
+  {
+    return update_values | update_quadrature_points | update_JxW_values |
+           update_gradients | update_hessians;
+  }
+
+  inline UpdateFlags
+  face_update_flags()
+  {
+    return update_values | update_quadrature_points | update_JxW_values |
+           update_gradients | update_hessians | update_normal_vectors;
+  }
+} // namespace
+
 template <int dim>
 NavierStokesScratchData<dim>::NavierStokesScratchData(
   const std::shared_ptr<SimulationControl> &simulation_control,
@@ -19,24 +37,46 @@ NavierStokesScratchData<dim>::NavierStokesScratchData(
   const Quadrature<dim>                    &quadrature,
   const Mapping<dim>                       &mapping,
   const Quadrature<dim - 1>                &face_quadrature)
+  : NavierStokesScratchData(
+      simulation_control,
+      properties_manager,
+      hp::FECollection<dim>(fe),
+      hp::QCollection<dim>(quadrature),
+      hp::MappingCollection<dim>(mapping),
+      std::vector<hp::QCollection<dim - 1>>{
+        hp::QCollection<dim - 1>(face_quadrature)})
+{}
+
+template <int dim>
+NavierStokesScratchData<dim>::NavierStokesScratchData(
+  const std::shared_ptr<SimulationControl>    &simulation_control,
+  const PhysicalPropertiesManager             &properties_manager,
+  const hp::FECollection<dim>                 &fe_collection,
+  const hp::QCollection<dim>                  &quadrature_collection,
+  const hp::MappingCollection<dim>            &mapping_collection,
+  const std::vector<hp::QCollection<dim - 1>> &face_quadrature_collections)
   : simulation_control(simulation_control)
   , properties_manager(properties_manager)
-  , fe_values(mapping,
-              fe,
-              quadrature,
-              update_values | update_quadrature_points | update_JxW_values |
-                update_gradients | update_hessians)
-  , fe_face_values(mapping,
-                   fe,
-                   face_quadrature,
-                   update_values | update_quadrature_points |
-                     update_JxW_values | update_gradients | update_hessians |
-                     update_normal_vectors)
+  , fe_collection(fe_collection)
+  , quadrature_collection(quadrature_collection)
+  , mapping_collection(mapping_collection)
+  , face_quadrature_collections(face_quadrature_collections)
+  , hp_fe_values(this->mapping_collection,
+                 this->fe_collection,
+                 this->quadrature_collection,
+                 cell_update_flags())
+  , hp_fe_face_values(this->mapping_collection,
+                      this->fe_collection,
+                      this->face_quadrature_collections,
+                      face_update_flags())
   , sdirk_table(
       time_stepping_is_sdirk(simulation_control->get_assembly_method()) ?
         ::sdirk_table(simulation_control->get_assembly_method()) :
         SDIRKTable())
 {
+  // Sized for the first cell type; reinit() reallocates for other types.
+  this->n_q_points = this->quadrature_collection[0].size();
+  this->n_dofs     = this->fe_collection[0].n_dofs_per_cell();
   allocate();
 
   // By default, the assembly of variables belonging to auxiliary physics is
@@ -59,19 +99,22 @@ NavierStokesScratchData<dim>::NavierStokesScratchData(
   const NavierStokesScratchData<dim> &sd)
   : simulation_control(sd.simulation_control)
   , properties_manager(sd.properties_manager)
-  , fe_values(sd.fe_values.get_mapping(),
-              sd.fe_values.get_fe(),
-              sd.fe_values.get_quadrature(),
-              update_values | update_quadrature_points | update_JxW_values |
-                update_gradients | update_hessians)
-  , fe_face_values(sd.fe_face_values.get_mapping(),
-                   sd.fe_face_values.get_fe(),
-                   sd.fe_face_values.get_quadrature(),
-                   update_values | update_quadrature_points |
-                     update_JxW_values | update_gradients | update_hessians |
-                     update_normal_vectors)
+  , fe_collection(sd.fe_collection)
+  , quadrature_collection(sd.quadrature_collection)
+  , mapping_collection(sd.mapping_collection)
+  , face_quadrature_collections(sd.face_quadrature_collections)
+  , hp_fe_values(this->mapping_collection,
+                 this->fe_collection,
+                 this->quadrature_collection,
+                 cell_update_flags())
+  , hp_fe_face_values(this->mapping_collection,
+                      this->fe_collection,
+                      this->face_quadrature_collections,
+                      face_update_flags())
   , sdirk_table(sd.sdirk_table)
 {
+  this->n_q_points = this->quadrature_collection[0].size();
+  this->n_dofs     = this->fe_collection[0].n_dofs_per_cell();
   allocate();
 
   // By default, the assembly of variables belonging to auxiliary physics is
@@ -126,8 +169,8 @@ NavierStokesScratchData<dim>::NavierStokesScratchData(
 
   if (sd.gather_particle_field_project)
     enable_particle_field_projection(
-      sd.fe_values.get_quadrature(),
-      sd.fe_values.get_mapping(),
+      sd.quadrature_collection[0],
+      sd.mapping_collection[0],
       sd.fe_values_particle_drag->get_fe(),
       sd.fe_values_particle_two_way_coupling_force->get_fe(),
       sd.fe_values_particle_velocity->get_fe(),
@@ -140,9 +183,8 @@ template <int dim>
 void
 NavierStokesScratchData<dim>::allocate()
 {
-  // Initialize size of arrays
-  this->n_q_points = fe_values.get_quadrature().size();
-  this->n_dofs     = fe_values.get_fe().n_dofs_per_cell();
+  // Initialize size of arrays, for the number of quadrature points and degrees
+  // of freedom set by the caller (those of the present cell type)
 
   // Initialize arrays related to quadrature
   this->JxW.reinit(n_q_points);
@@ -204,10 +246,10 @@ NavierStokesScratchData<dim>::allocate()
   this->grad_phi_p.reinit(n_q_points, n_dofs);
 
   // Physical properties
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::pressure, n_q_points));
-  fields.insert(
-    std::pair<field, std::vector<double>>(field::shear_rate, n_q_points));
+  // Assigned rather than inserted, since allocate() is called again when the
+  // number of quadrature points changes (hybrid meshes)
+  fields[field::pressure]   = std::vector<double>(n_q_points);
+  fields[field::shear_rate] = std::vector<double>(n_q_points);
 
   density                               = std::vector<double>(n_q_points);
   dynamic_viscosity                     = std::vector<double>(n_q_points);
@@ -236,10 +278,21 @@ NavierStokesScratchData<dim>::reinit(
   const Tensor<1, dim>                 &beta_force,
   const double                          pressure_scaling_factor)
 {
-  this->fe_values.reinit(cell);
+  this->hp_fe_values.reinit(cell);
+  const FEValues<dim> &fe_values = this->hp_fe_values.get_present_fe_values();
 
-  quadrature_points = this->fe_values.get_quadrature_points();
-  auto &fe          = this->fe_values.get_fe();
+  // On a hybrid mesh, the number of quadrature points and degrees of freedom
+  // changes with the cell type
+  if (fe_values.n_quadrature_points != this->n_q_points ||
+      fe_values.dofs_per_cell != this->n_dofs)
+    {
+      this->n_q_points = fe_values.n_quadrature_points;
+      this->n_dofs     = fe_values.dofs_per_cell;
+      allocate();
+    }
+
+  quadrature_points = fe_values.get_quadrature_points();
+  auto &fe          = fe_values.get_fe();
 
   forcing_function->vector_value_list(quadrature_points, this->rhs_force);
 
@@ -269,26 +322,26 @@ NavierStokesScratchData<dim>::reinit(
 
   // Compute cell diameter
   double cell_measure =
-    compute_cell_measure_with_JxW(this->fe_values.get_JxW_values());
+    compute_cell_measure_with_JxW(fe_values.get_JxW_values());
   this->cell_size = compute_cell_diameter<dim>(cell_measure, fe.degree);
 
   // For the SDIRK methods, \sum_{j=1}^{i-1} a_{ij} k_j is needed for the
   // assembler
   if (this->simulation_control->is_sdirk())
     {
-      this->fe_values[velocities].get_function_values(sum_over_previous_stages,
+      fe_values[velocities].get_function_values(sum_over_previous_stages,
                                                       this->sdirk_stage_sum);
     }
 
   // Gather velocity (values, gradient and laplacian)
-  this->fe_values[velocities].get_function_values(current_solution,
+  fe_values[velocities].get_function_values(current_solution,
                                                   this->velocity_values);
-  this->fe_values[velocities].get_function_gradients(current_solution,
+  fe_values[velocities].get_function_gradients(current_solution,
                                                      this->velocity_gradients);
-  this->fe_values[velocities].get_function_laplacians(
+  fe_values[velocities].get_function_laplacians(
     current_solution, this->velocity_laplacians);
   if (gather_hessian)
-    this->fe_values[velocities].get_function_hessians(current_solution,
+    fe_values[velocities].get_function_hessians(current_solution,
                                                       this->velocity_hessians);
 
   // Gather convective velocity (same as velocity_values unless ALE is
@@ -328,7 +381,7 @@ NavierStokesScratchData<dim>::reinit(
 
   for (unsigned int p = 0; p < previous_solutions.size(); ++p)
     {
-      this->fe_values[velocities].get_function_values(
+      fe_values[velocities].get_function_values(
         previous_solutions[p], previous_velocity_values[p]);
     }
 
@@ -337,20 +390,20 @@ NavierStokesScratchData<dim>::reinit(
   if (!this->properties_manager.density_is_constant())
     for (unsigned int p = 0; p < previous_solutions.size(); ++p)
       {
-        this->fe_values[pressure].get_function_values(
+        fe_values[pressure].get_function_values(
           previous_solutions[p], previous_pressure_values[p]);
       }
 
   for (unsigned int q = 0; q < n_q_points; ++q)
     {
-      this->JxW[q] = this->fe_values.JxW(q);
+      this->JxW[q] = fe_values.JxW(q);
       for (unsigned int k = 0; k < n_dofs; ++k)
         {
           // Velocity
-          this->phi_u[q][k]      = this->fe_values[velocities].value(k, q);
-          this->div_phi_u[q][k]  = this->fe_values[velocities].divergence(k, q);
-          this->grad_phi_u[q][k] = this->fe_values[velocities].gradient(k, q);
-          this->hess_phi_u[q][k] = this->fe_values[velocities].hessian(k, q);
+          this->phi_u[q][k]      = fe_values[velocities].value(k, q);
+          this->div_phi_u[q][k]  = fe_values[velocities].divergence(k, q);
+          this->grad_phi_u[q][k] = fe_values[velocities].gradient(k, q);
+          this->hess_phi_u[q][k] = fe_values[velocities].hessian(k, q);
           for (int d = 0; d < dim; ++d)
             this->laplacian_phi_u[q][k][d] = trace(this->hess_phi_u[q][k][d]);
 
@@ -375,8 +428,8 @@ NavierStokesScratchData<dim>::reinit(
                 }
             }
           // Pressure
-          this->phi_p[q][k]      = this->fe_values[pressure].value(k, q);
-          this->grad_phi_p[q][k] = this->fe_values[pressure].gradient(k, q);
+          this->phi_p[q][k]      = fe_values[pressure].value(k, q);
+          this->grad_phi_p[q][k] = fe_values[pressure].gradient(k, q);
         }
     }
 
@@ -385,37 +438,48 @@ NavierStokesScratchData<dim>::reinit(
     {
       n_faces          = cell->n_faces();
       is_boundary_face = std::vector<bool>(n_faces, false);
-      n_faces_q_points = fe_face_values.get_quadrature().size();
       boundary_face_id = std::vector<unsigned int>(n_faces);
+
+      // Number of quadrature points per face: one face rule for all faces,
+      // or one per face (the triangular and quadrilateral faces of wedges and
+      // pyramids)
+      const hp::QCollection<dim - 1> &face_rules =
+        this->face_quadrature_collections.size() == 1 ?
+          this->face_quadrature_collections[0] :
+          this->face_quadrature_collections[cell->active_fe_index()];
+      face_n_q_points.resize(n_faces);
+      for (unsigned int face = 0; face < n_faces; ++face)
+        face_n_q_points[face] =
+          face_rules[face_rules.size() == 1 ? 0 : face].size();
+      n_faces_q_points =
+        *std::max_element(face_n_q_points.begin(), face_n_q_points.end());
 
       face_JxW.reinit(n_faces, n_faces_q_points);
 
       // Velocity and pressure values
-      // First vector is face number, second quadrature point
-      this->face_velocity_values = std::vector<std::vector<Tensor<1, dim>>>(
-        n_faces, std::vector<Tensor<1, dim>>(n_faces_q_points));
-
-      this->face_velocity_divergences =
-        std::vector<std::vector<double>>(n_faces,
-                                         std::vector<double>(n_faces_q_points));
-
-      this->face_velocity_gradients = std::vector<std::vector<Tensor<2, dim>>>(
-        n_faces, std::vector<Tensor<2, dim>>(n_faces_q_points));
-
-      this->face_velocity_laplacians = std::vector<std::vector<Tensor<1, dim>>>(
-        n_faces, std::vector<Tensor<1, dim>>(n_faces_q_points));
-
-      this->face_pressure_values =
-        std::vector<std::vector<double>>(n_faces,
-                                         std::vector<double>(n_faces_q_points));
-
-      this->face_pressure_gradients = std::vector<std::vector<Tensor<1, dim>>>(
-        n_faces, std::vector<Tensor<1, dim>>(n_faces_q_points));
+      // First vector is face number, second quadrature point. The vectors
+      // have the size of the face rule, since deal.II fills them entirely.
+      this->face_velocity_values.resize(n_faces);
+      this->face_velocity_divergences.resize(n_faces);
+      this->face_velocity_gradients.resize(n_faces);
+      this->face_velocity_laplacians.resize(n_faces);
+      this->face_pressure_values.resize(n_faces);
+      this->face_pressure_gradients.resize(n_faces);
+      this->face_quadrature_points.resize(n_faces);
+      for (unsigned int face = 0; face < n_faces; ++face)
+        {
+          const unsigned int n_q = face_n_q_points[face];
+          this->face_velocity_values[face] = std::vector<Tensor<1, dim>>(n_q);
+          this->face_velocity_divergences[face] = std::vector<double>(n_q);
+          this->face_velocity_gradients[face] = std::vector<Tensor<2, dim>>(n_q);
+          this->face_velocity_laplacians[face] =
+            std::vector<Tensor<1, dim>>(n_q);
+          this->face_pressure_values[face]    = std::vector<double>(n_q);
+          this->face_pressure_gradients[face] = std::vector<Tensor<1, dim>>(n_q);
+          this->face_quadrature_points[face]  = std::vector<Point<dim>>(n_q);
+        }
 
       this->face_normal.reinit(n_faces, n_faces_q_points);
-
-      this->face_quadrature_points = std::vector<std::vector<Point<dim>>>(
-        n_faces, std::vector<Point<dim>>(n_faces_q_points));
 
       this->face_div_phi_u.reinit(n_faces, n_faces_q_points, n_dofs);
 
@@ -433,53 +497,55 @@ NavierStokesScratchData<dim>::reinit(
           is_boundary_face[face] = cell->face(face)->at_boundary();
           if (is_boundary_face[face])
             {
-              fe_face_values.reinit(cell, face);
-              n_dofs = fe_face_values.get_fe().n_dofs_per_cell();
+              this->hp_fe_face_values.reinit(cell, face);
+              const FEFaceValues<dim> &fe_face_values =
+                this->hp_fe_face_values.get_present_fe_values();
+              AssertDimension(fe_face_values.n_quadrature_points,
+                              face_n_q_points[face]);
               boundary_face_id[face] = cell->face(face)->boundary_id();
               // Shape functions
               // First vector is face number, second quadrature point, third
               // DOF
 
               // Gather velocity (values, gradient and laplacian)
-              this->fe_face_values[velocities].get_function_values(
+              fe_face_values[velocities].get_function_values(
                 current_solution, this->face_velocity_values[face]);
-              this->fe_face_values[velocities].get_function_gradients(
+              fe_face_values[velocities].get_function_gradients(
                 current_solution, this->face_velocity_gradients[face]);
-              this->fe_face_values[velocities].get_function_laplacians(
+              fe_face_values[velocities].get_function_laplacians(
                 current_solution, this->face_velocity_laplacians[face]);
 
               // Gather pressure (values, gradient)
-              this->fe_face_values[pressure].get_function_values(
+              fe_face_values[pressure].get_function_values(
                 current_solution, this->face_pressure_values[face]);
-              this->fe_face_values[pressure].get_function_gradients(
+              fe_face_values[pressure].get_function_gradients(
                 current_solution, this->face_pressure_gradients[face]);
 
-              for (unsigned int q = 0; q < n_faces_q_points; ++q)
+              for (unsigned int q = 0; q < face_n_q_points[face]; ++q)
                 {
-                  this->face_JxW[face][q] = this->fe_face_values.JxW(q);
-                  this->face_normal[face][q] =
-                    this->fe_face_values.normal_vector(q);
+                  this->face_JxW[face][q]    = fe_face_values.JxW(q);
+                  this->face_normal[face][q] = fe_face_values.normal_vector(q);
                   this->face_quadrature_points[face][q] =
-                    this->fe_face_values.quadrature_point(q);
+                    fe_face_values.quadrature_point(q);
                   for (const unsigned int k : fe_face_values.dof_indices())
                     {
                       // Velocity
                       this->face_phi_u[face][q][k] =
-                        this->fe_face_values[velocities].value(k, q);
+                        fe_face_values[velocities].value(k, q);
                       this->face_div_phi_u[face][q][k] =
-                        this->fe_face_values[velocities].divergence(k, q);
+                        fe_face_values[velocities].divergence(k, q);
                       this->face_grad_phi_u[face][q][k] =
-                        this->fe_face_values[velocities].gradient(k, q);
+                        fe_face_values[velocities].gradient(k, q);
                       this->face_hess_phi_u[face][q][k] =
-                        this->fe_face_values[velocities].hessian(k, q);
+                        fe_face_values[velocities].hessian(k, q);
                       for (int d = 0; d < dim; ++d)
                         this->face_laplacian_phi_u[face][q][k][d] =
                           trace(this->face_hess_phi_u[face][q][k][d]);
                       // Pressure
                       this->face_phi_p[face][q][k] =
-                        this->fe_face_values[pressure].value(k, q);
+                        fe_face_values[pressure].value(k, q);
                       this->face_grad_phi_p[face][q][k] =
-                        this->fe_face_values[pressure].gradient(k, q);
+                        fe_face_values[pressure].gradient(k, q);
                     }
                 }
             }
@@ -998,7 +1064,8 @@ NavierStokesScratchData<dim>::reinit_mortar(
     {
       // Shift quadrature point by the center of rotation
       const auto p =
-        fe_values.quadrature_point(q) - mortar_parameters.center_of_rotation;
+        this->hp_fe_values.get_present_fe_values().quadrature_point(q) -
+        mortar_parameters.center_of_rotation;
 
       // Compute terms of u_ale
       rotor_linear_velocity_values[q] =
@@ -1500,7 +1567,7 @@ NavierStokesScratchData<dim>::calculate_fluid_fields_at_particle_location(
   const VectorType               &previous_velocity_pressure_solution,
   const Parameters::DragCoupling &drag_coupling)
 {
-  FEValues<dim> fe_values_local_particles(this->fe_values.get_fe(),
+  FEValues<dim> fe_values_local_particles(this->fe_collection[0],
                                           q_particles_location,
                                           update_gradients | update_values |
                                             update_hessians);

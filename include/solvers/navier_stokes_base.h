@@ -37,6 +37,10 @@
 #include <deal.II/fe/mapping_q_cache.h>
 
 #include <deal.II/grid/grid_out.h>
+
+#include <deal.II/hp/fe_collection.h>
+#include <deal.II/hp/mapping_collection.h>
+#include <deal.II/hp/q_collection.h>
 #include <deal.II/grid/grid_tools.h>
 
 #include <deal.II/lac/affine_constraints.h>
@@ -190,7 +194,9 @@ protected:
     return simulation_parameters.linear_solver.at(PhysicsID::fluid_dynamics)
                .rescale_residual_by_volume ?
              std::sqrt(
-               GridTools::volume(*this->triangulation, *this->mapping)) :
+               hybrid ?
+                 hybrid_volume() :
+                 GridTools::volume(*this->triangulation, *this->mapping)) :
              1.;
   }
 
@@ -555,6 +561,25 @@ protected:
   reinit_mortar_operators();
 
   /**
+   * @brief Index of the finite element of a cell type in the hp collections
+   * (fe_collection, mapping_collection, cell_quadrature_collection and
+   * face_quadrature_collections). Always 0 unless the mesh is hybrid.
+   *
+   * @param[in] reference_cell The type of the cell.
+   */
+  unsigned int
+  fe_index_of(const ReferenceCell &reference_cell) const;
+
+  /**
+   * @brief Sets the active FE index of each locally owned cell from its type.
+   * Does nothing unless the mesh is hybrid. Must be called before the DoFs
+   * are distributed, after every change of the triangulation, since the
+   * children of a pyramid are pyramids and tetrahedra.
+   */
+  void
+  set_active_fe_indices();
+
+  /**
    * @brief Returns the mapping shared pointer. A MappingQCache is
    * necessary for prescribed rotation in rotor-stator configurations.
    */
@@ -565,6 +590,29 @@ protected:
       return this->mapping;
     else
       return this->mapping_cache;
+  }
+
+  /**
+   * @brief Volume of the triangulation on a hybrid mesh, integrated with the
+   * mapping and quadrature of each cell type (GridTools::volume() takes a
+   * single mapping). Requires the DoFs to be distributed.
+   */
+  double
+  hybrid_volume() const;
+
+  /**
+   * @brief Returns the mapping as an hp collection, for the deal.II functions
+   * that take one: the mapping of each cell type on a hybrid mesh, otherwise
+   * the mapping of get_mapping() alone. The single-mapping versions of these
+   * deal.II functions wrap the mapping in such a collection themselves, so
+   * the results do not change for meshes that are not hybrid.
+   */
+  hp::MappingCollection<dim>
+  get_mapping_collection()
+  {
+    if (hybrid)
+      return mapping_collection;
+    return hp::MappingCollection<dim>(*get_mapping());
   }
 
   /**
@@ -982,6 +1030,26 @@ protected:
   std::shared_ptr<Mapping<dim>>        mapping;
   std::shared_ptr<Quadrature<dim>>     cell_quadrature;
   std::shared_ptr<Quadrature<dim - 1>> face_quadrature;
+
+  // The finite element, mapping and quadratures of each cell type, indexed by
+  // the active FE index of a cell (fe_index_of()). Without a hybrid mesh, each
+  // collection holds one entry: *fe, *mapping, *cell_quadrature and
+  // *face_quadrature. With a hybrid mesh, fe, mapping, cell_quadrature and
+  // face_quadrature are those of the hypercube (index 0); code that only
+  // supports a single cell type may still use them, the rest uses the
+  // collections.
+  hp::FECollection<dim>      fe_collection;
+  hp::MappingCollection<dim> mapping_collection;
+  hp::QCollection<dim>       cell_quadrature_collection;
+  // For each FE index, either one face rule for all faces or one rule per face
+  // (wedges and pyramids have triangular and quadrilateral faces).
+  std::vector<hp::QCollection<dim - 1>> face_quadrature_collections;
+  // One face rule per FE index, for functions that take an hp::QCollection
+  // of face rules. Only valid for cell types whose faces all have the same
+  // type, i.e. not for wedges and pyramids.
+  hp::QCollection<dim - 1> face_quadrature_collection;
+  // Whether the mesh is hybrid (hp collections with one entry per cell type)
+  bool hybrid;
 
   // Mortar coupling manager and operator
   std::shared_ptr<MortarManagerBase<dim>>        mortar_manager;

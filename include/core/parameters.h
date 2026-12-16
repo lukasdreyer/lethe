@@ -2056,6 +2056,10 @@ namespace Parameters
     /// Allow the use of a simplex mesh
     bool simplex = false;
 
+    /// Allow a mesh that mixes cell types (quadrilaterals and triangles in 2D;
+    /// hexahedra, tetrahedra, wedges and pyramids in 3D). Implies simplex.
+    bool hybrid = false;
+
     /// Target size when automatically refining initial mesh
     double target_size = 1.;
 

@@ -75,7 +75,14 @@ FluidDynamicsMatrixBased<dim>::setup_dofs_fd()
   // Now reset system matrix
   system_matrix.clear();
 
-  this->dof_handler->distribute_dofs(*this->fe);
+  if (this->hybrid)
+    {
+      // One finite element per cell type
+      this->set_active_fe_indices();
+      this->dof_handler->distribute_dofs(this->fe_collection);
+    }
+  else
+    this->dof_handler->distribute_dofs(*this->fe);
   DoFRenumbering::Cuthill_McKee(*this->dof_handler);
 
   this->locally_owned_dofs = this->dof_handler->locally_owned_dofs();
@@ -180,7 +187,9 @@ FluidDynamicsMatrixBased<dim>::setup_dofs_fd()
     }
 
   double global_volume =
-    GridTools::volume(*this->triangulation, *this->get_mapping());
+    this->hybrid ?
+      this->hybrid_volume() :
+      GridTools::volume(*this->triangulation, *this->get_mapping());
 
   this->pcout << "   Number of active cells:       "
               << this->triangulation->n_global_active_cells() << std::endl
@@ -188,6 +197,25 @@ FluidDynamicsMatrixBased<dim>::setup_dofs_fd()
               << this->dof_handler->n_dofs() << std::endl;
   this->pcout << "   Volume of triangulation:      " << global_volume
               << std::endl;
+  if (this->hybrid)
+    {
+      // Number of cells of each type (the order of the hp collections)
+      std::vector<unsigned int> n_cells(this->fe_collection.size(), 0);
+      for (const auto &cell : this->dof_handler->active_cell_iterators())
+        if (cell->is_locally_owned())
+          ++n_cells[cell->active_fe_index()];
+      Utilities::MPI::sum(n_cells, this->mpi_communicator, n_cells);
+      const std::vector<std::string> names =
+        (dim == 2) ? std::vector<std::string>{"quadrilaterals", "triangles"} :
+                     std::vector<std::string>{"hexahedra",
+                                              "tetrahedra",
+                                              "wedges",
+                                              "pyramids"};
+      this->pcout << "   Cells per type:              ";
+      for (unsigned int i = 0; i < n_cells.size(); ++i)
+        this->pcout << " " << n_cells[i] << " " << names[i];
+      this->pcout << std::endl;
+    }
 
 
   // Provide the fluid dynamics dof_handler and present solution to the
@@ -739,13 +767,22 @@ FluidDynamicsMatrixBased<dim>::assemble_system_matrix()
   this->system_matrix = 0;
   setup_assemblers();
 
-  auto scratch_data = NavierStokesScratchData<dim>(
-    this->simulation_control,
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->get_mapping(),
-    *this->face_quadrature);
+  auto scratch_data =
+    this->hybrid ?
+      NavierStokesScratchData<dim>(
+        this->simulation_control,
+        this->simulation_parameters.physical_properties_manager,
+        this->fe_collection,
+        this->cell_quadrature_collection,
+        this->mapping_collection,
+        this->face_quadrature_collections) :
+      NavierStokesScratchData<dim>(
+        this->simulation_control,
+        this->simulation_parameters.physical_properties_manager,
+        *this->fe,
+        *this->cell_quadrature,
+        *this->get_mapping(),
+        *this->face_quadrature);
 
   if (this->simulation_parameters.multiphysics.CLS)
     {
@@ -931,6 +968,8 @@ FluidDynamicsMatrixBased<dim>::assemble_local_system_matrix(
 
   scratch_data.calculate_physical_properties();
 
+  // On a hybrid mesh, the size of the local system changes with the cell type
+  copy_data.resize(scratch_data.n_dofs, scratch_data.n_q_points);
   copy_data.reset();
 
   if (this->simulation_parameters.physical_properties_manager
@@ -973,13 +1012,22 @@ FluidDynamicsMatrixBased<dim>::assemble_system_rhs()
   this->system_rhs = 0;
   setup_assemblers();
 
-  auto scratch_data = NavierStokesScratchData<dim>(
-    this->simulation_control,
-    this->simulation_parameters.physical_properties_manager,
-    *this->fe,
-    *this->cell_quadrature,
-    *this->get_mapping(),
-    *this->face_quadrature);
+  auto scratch_data =
+    this->hybrid ?
+      NavierStokesScratchData<dim>(
+        this->simulation_control,
+        this->simulation_parameters.physical_properties_manager,
+        this->fe_collection,
+        this->cell_quadrature_collection,
+        this->mapping_collection,
+        this->face_quadrature_collections) :
+      NavierStokesScratchData<dim>(
+        this->simulation_control,
+        this->simulation_parameters.physical_properties_manager,
+        *this->fe,
+        *this->cell_quadrature,
+        *this->get_mapping(),
+        *this->face_quadrature);
 
   if (this->simulation_parameters.multiphysics.CLS)
     {
@@ -1173,6 +1221,8 @@ FluidDynamicsMatrixBased<dim>::assemble_local_system_rhs(
 
   scratch_data.calculate_physical_properties();
 
+  // On a hybrid mesh, the size of the local system changes with the cell type
+  copy_data.resize(scratch_data.n_dofs, scratch_data.n_q_points);
   copy_data.reset();
 
   if (this->simulation_parameters.physical_properties_manager
@@ -1434,6 +1484,10 @@ template <int dim>
 void
 FluidDynamicsMatrixBased<dim>::assemble_L2_projection()
 {
+  AssertThrow(!this->hybrid,
+              ExcMessage("The L2 projection initial condition is not "
+                         "supported yet for hybrid meshes."));
+
   system_matrix    = 0;
   this->system_rhs = 0;
   FEValues<dim>               fe_values(*this->get_mapping(),

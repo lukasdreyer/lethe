@@ -84,7 +84,6 @@ public:
     , strong_residual(n_q_points)
     , strong_jacobian(n_q_points, Vector<double>(n_dofs)){};
 
-
   /**
    * @brief Resets the cell_matrix, cell_rhs, strong_residual
    * and strong_jacobian to zero.
@@ -235,6 +234,28 @@ public:
     , local_dof_indices(n_dofs)
     , strong_residual(n_q_points)
     , strong_jacobian(n_q_points, std::vector<Tensor<1, dim>>(n_dofs)){};
+
+  /**
+   * @brief Changes the number of degrees of freedom and quadrature points,
+   * for meshes that mix cell types (hybrid meshes). Does nothing if they do
+   * not change. The content is undefined afterwards: call reset().
+   *
+   * @param n_dofs Number of degrees of freedom of the present cell
+   *
+   * @param n_q_points Number of quadrature points of the present cell
+   */
+  void
+  resize(const unsigned int n_dofs, const unsigned int n_q_points)
+  {
+    if (local_dof_indices.size() == n_dofs &&
+        strong_residual.size() == n_q_points)
+      return;
+    local_matrix.reinit(n_dofs, n_dofs);
+    local_rhs.reinit(n_dofs);
+    local_dof_indices.resize(n_dofs);
+    strong_residual.resize(n_q_points);
+    strong_jacobian.assign(n_q_points, std::vector<Tensor<1, dim>>(n_dofs));
+  }
 
   /**
    * @brief Resets the cell_matrix, cell_rhs, strong_residual

@@ -25,6 +25,9 @@
 #include <deal.II/fe/fe_values.h>
 #include <deal.II/fe/mapping_q.h>
 
+// hp
+#include <deal.II/hp/fe_values.h>
+
 // Lethe includes
 #include <core/fluid_dynamics_boundary_conditions.h>
 #include <core/rheological_model.h>
@@ -236,24 +239,35 @@ calculate_CFL(const DoFHandler<dim> &dof_handler,
               const Quadrature<dim> &quadrature_formula,
               const Mapping<dim>    &mapping)
 {
-  FESystem<dim, dim> fe = dof_handler.get_fe();
-  FEValues<dim>      fe_values(mapping,
-                          fe,
-                          quadrature_formula,
-                          update_values | update_quadrature_points |
-                            update_JxW_values);
+  return calculate_CFL(dof_handler,
+                       evaluation_point,
+                       time_step,
+                       hp::QCollection<dim>(quadrature_formula),
+                       hp::MappingCollection<dim>(mapping));
+}
+
+template <int dim, typename VectorType>
+double
+calculate_CFL(const DoFHandler<dim>            &dof_handler,
+              const VectorType                 &evaluation_point,
+              const double                      time_step,
+              const hp::QCollection<dim>       &quadrature_collection,
+              const hp::MappingCollection<dim> &mapping_collection)
+{
+  hp::FEValues<dim> hp_fe_values(mapping_collection,
+                                 dof_handler.get_fe_collection(),
+                                 quadrature_collection,
+                                 update_values | update_quadrature_points |
+                                   update_JxW_values);
 
   const FEValuesExtractors::Vector velocities(0);
-  const unsigned int               n_q_points = quadrature_formula.size();
+  // The number of quadrature points depends on the cell type (hybrid meshes)
+  unsigned int n_q_points = 0;
 
-
-  std::vector<Tensor<1, dim>> present_velocity_values(n_q_points);
+  std::vector<Tensor<1, dim>> present_velocity_values;
 
   // Element size
   double h;
-
-  // Element degree
-  const unsigned int degree = fe.degree;
 
   // CFL
   double CFL = 0;
@@ -262,12 +276,19 @@ calculate_CFL(const DoFHandler<dim> &dof_handler,
     {
       if (cell->is_locally_owned())
         {
-          fe_values.reinit(cell);
+          hp_fe_values.reinit(cell);
+          const FEValues<dim> &fe_values = hp_fe_values.get_present_fe_values();
+          if (fe_values.n_quadrature_points != n_q_points)
+            {
+              n_q_points = fe_values.n_quadrature_points;
+              present_velocity_values.resize(n_q_points);
+            }
 
           // Compute cell diameter
           double cell_measure =
             compute_cell_measure_with_JxW(fe_values.get_JxW_values());
-          h = compute_cell_diameter<dim>(cell_measure, degree);
+          h = compute_cell_diameter<dim>(cell_measure,
+                                         fe_values.get_fe().degree);
 
           fe_values[velocities].get_function_values(evaluation_point,
                                                     present_velocity_values);
@@ -332,6 +353,45 @@ calculate_CFL<3, GlobalBlockVectorType>(
   const Quadrature<3>         &quadrature_formula,
   const Mapping<3>            &mapping);
 
+// hp version of calculate_CFL()
+template double
+calculate_CFL<2, GlobalVectorType>(const DoFHandler<2> &,
+                   const GlobalVectorType &,
+                   const double,
+                   const hp::QCollection<2> &,
+                   const hp::MappingCollection<2> &);
+template double
+calculate_CFL<3, GlobalVectorType>(const DoFHandler<3> &,
+                   const GlobalVectorType &,
+                   const double,
+                   const hp::QCollection<3> &,
+                   const hp::MappingCollection<3> &);
+#ifndef LETHE_USE_LDV
+template double
+calculate_CFL<2, LinearAlgebra::distributed::Vector<double>>(const DoFHandler<2> &,
+                   const LinearAlgebra::distributed::Vector<double> &,
+                   const double,
+                   const hp::QCollection<2> &,
+                   const hp::MappingCollection<2> &);
+template double
+calculate_CFL<3, LinearAlgebra::distributed::Vector<double>>(const DoFHandler<3> &,
+                   const LinearAlgebra::distributed::Vector<double> &,
+                   const double,
+                   const hp::QCollection<3> &,
+                   const hp::MappingCollection<3> &);
+#endif
+template double
+calculate_CFL<2, GlobalBlockVectorType>(const DoFHandler<2> &,
+                   const GlobalBlockVectorType &,
+                   const double,
+                   const hp::QCollection<2> &,
+                   const hp::MappingCollection<2> &);
+template double
+calculate_CFL<3, GlobalBlockVectorType>(const DoFHandler<3> &,
+                   const GlobalBlockVectorType &,
+                   const double,
+                   const hp::QCollection<3> &,
+                   const hp::MappingCollection<3> &);
 
 template <int dim, typename VectorType>
 double
@@ -886,18 +946,36 @@ calculate_forces(const DoFHandler<dim>           &dof_handler,
                  const Quadrature<dim - 1> &face_quadrature_formula,
                  const Mapping<dim>        &mapping)
 {
-  const FESystem<dim, dim> fe = dof_handler.get_fe();
+  return calculate_forces(dof_handler,
+                          evaluation_point,
+                          properties_manager,
+                          boundary_conditions,
+                          std::vector<hp::QCollection<dim - 1>>{
+                            hp::QCollection<dim - 1>(face_quadrature_formula)},
+                          hp::MappingCollection<dim>(mapping));
+}
 
+template <int dim, typename VectorType>
+std::vector<std::map<types::boundary_id, Tensor<1, dim>>>
+calculate_forces(
+  const DoFHandler<dim>           &dof_handler,
+  const VectorType                &evaluation_point,
+  const PhysicalPropertiesManager &properties_manager,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<dim>
+                                              &boundary_conditions,
+  const std::vector<hp::QCollection<dim - 1>> &face_quadrature_collections,
+  const hp::MappingCollection<dim>            &mapping_collection)
+{
   // Rheological model for viscosity properties
   double     kinematic_viscosity;
   const auto rheological_model = properties_manager.get_rheology();
 
-
-  const unsigned int               n_q_points = face_quadrature_formula.size();
+  // The number of quadrature points depends on the face (hybrid meshes)
+  unsigned int                     n_q_points = 0;
   const FEValuesExtractors::Vector velocities(0);
   const FEValuesExtractors::Scalar pressure(dim);
-  std::vector<double>              pressure_values(n_q_points);
-  std::vector<Tensor<2, dim>>      velocity_gradients(n_q_points);
+  std::vector<double>              pressure_values;
+  std::vector<Tensor<2, dim>>      velocity_gradients;
   Tensor<1, dim>                   normal_vector;
   Tensor<2, dim>                   shear_rate;
   Tensor<2, dim>                   fluid_stress;
@@ -908,13 +986,15 @@ calculate_forces(const DoFHandler<dim>           &dof_handler,
   std::map<types::boundary_id, Tensor<1, dim>> pressure_force_map;
   std::map<types::boundary_id, Tensor<1, dim>> force_map;
 
-  FEFaceValues<dim> fe_face_values(mapping,
-                                   fe,
-                                   face_quadrature_formula,
-                                   update_values | update_quadrature_points |
-                                     update_gradients | update_JxW_values |
-                                     update_normal_vectors);
-  const MPI_Comm    mpi_communicator = dof_handler.get_mpi_communicator();
+  hp::FEFaceValues<dim> hp_fe_face_values(mapping_collection,
+                                          dof_handler.get_fe_collection(),
+                                          face_quadrature_collections,
+                                          update_values |
+                                            update_quadrature_points |
+                                            update_gradients |
+                                            update_JxW_values |
+                                            update_normal_vectors);
+  const MPI_Comm        mpi_communicator = dof_handler.get_mpi_communicator();
 
   for (const auto &cell : dof_handler.active_cell_iterators())
     {
@@ -928,10 +1008,16 @@ calculate_forces(const DoFHandler<dim>           &dof_handler,
                     {
                       const auto boundary_id = cell->face(face)->boundary_id();
 
-                      fe_face_values.reinit(cell, face);
+                      hp_fe_face_values.reinit(cell, face);
+                      const FEFaceValues<dim> &fe_face_values =
+                        hp_fe_face_values.get_present_fe_values();
+                      if (fe_face_values.n_quadrature_points != n_q_points)
+                        {
+                          n_q_points = fe_face_values.n_quadrature_points;
+                          pressure_values.resize(n_q_points);
+                          velocity_gradients.resize(n_q_points);
+                        }
 
-                      std::vector<Point<dim>> q_points =
-                        fe_face_values.get_quadrature_points();
                       fe_face_values[velocities].get_function_gradients(
                         evaluation_point, velocity_gradients);
                       fe_face_values[pressure].get_function_values(
@@ -1235,31 +1321,63 @@ calculate_L2_error(const DoFHandler<dim> &dof_handler,
                    const Quadrature<dim> &quadrature_formula,
                    const Mapping<dim>    &mapping)
 {
-  const FESystem<dim, dim> fe = dof_handler.get_fe();
-  FEValues<dim>            fe_values(mapping,
-                          fe,
-                          quadrature_formula,
-                          update_values | update_gradients |
-                            update_quadrature_points | update_JxW_values);
+  return calculate_L2_error(dof_handler,
+                            evaluation_point,
+                            exact_solution,
+                            hp::QCollection<dim>(quadrature_formula),
+                            hp::MappingCollection<dim>(mapping));
+}
+
+template <int dim, typename VectorType>
+std::pair<double, double>
+calculate_L2_error(const DoFHandler<dim>            &dof_handler,
+                   const VectorType                 &evaluation_point,
+                   const Function<dim>              *exact_solution,
+                   const hp::QCollection<dim>       &quadrature_collection,
+                   const hp::MappingCollection<dim> &mapping_collection)
+{
+  hp::FEValues<dim> hp_fe_values(mapping_collection,
+                                 dof_handler.get_fe_collection(),
+                                 quadrature_collection,
+                                 update_values | update_gradients |
+                                   update_quadrature_points |
+                                   update_JxW_values);
 
   const FEValuesExtractors::Vector velocities(0);
   const FEValuesExtractors::Scalar pressure(dim);
-  const unsigned int               n_q_points = quadrature_formula.size();
+  // The number of quadrature points depends on the cell type (hybrid meshes)
+  unsigned int n_q_points = 0;
 
-  std::vector<Vector<double>> q_exactSol(n_q_points, Vector<double>(dim + 1));
+  std::vector<Vector<double>> q_exactSol;
 
-  std::vector<Tensor<1, dim>> local_velocity_values(n_q_points);
-  std::vector<double>         local_pressure_values(n_q_points);
+  std::vector<Tensor<1, dim>> local_velocity_values;
+  std::vector<double>         local_pressure_values;
+
+  // Reinitializes the FEValues of the cell and sizes the vectors for its
+  // number of quadrature points
+  const auto reinit = [&](const auto &cell) -> const FEValues<dim> & {
+    hp_fe_values.reinit(cell);
+    const FEValues<dim> &fe_values = hp_fe_values.get_present_fe_values();
+    if (fe_values.n_quadrature_points != n_q_points)
+      {
+        n_q_points = fe_values.n_quadrature_points;
+        q_exactSol.assign(n_q_points, Vector<double>(dim + 1));
+        local_velocity_values.resize(n_q_points);
+        local_pressure_values.resize(n_q_points);
+      }
+    return fe_values;
+  };
 
   double pressure_integral       = 0;
   double exact_pressure_integral = 0;
+  double volume                  = 0;
 
   // loop over elements to calculate average pressure
   for (const auto &cell : dof_handler.active_cell_iterators())
     {
       if (cell->is_locally_owned())
         {
-          fe_values.reinit(cell);
+          const FEValues<dim> &fe_values = reinit(cell);
 
           fe_values[pressure].get_function_values(evaluation_point,
                                                   local_pressure_values);
@@ -1271,6 +1389,7 @@ calculate_L2_error(const DoFHandler<dim> &dof_handler,
             {
               pressure_integral += local_pressure_values[q] * fe_values.JxW(q);
               exact_pressure_integral += q_exactSol[q][dim] * fe_values.JxW(q);
+              volume += fe_values.JxW(q);
             }
         }
     }
@@ -1279,10 +1398,14 @@ calculate_L2_error(const DoFHandler<dim> &dof_handler,
   exact_pressure_integral =
     Utilities::MPI::sum(exact_pressure_integral, mpi_communicator);
 
-  // double global_volume    =
-  // GridTools::volume(dof_handler.get_triangulation(),*mapping);
+  // With a single mapping, the volume is computed as before the hp version of
+  // this function; with one mapping per cell type (hybrid meshes), it is the
+  // integral of 1 with the quadrature above
   double global_volume =
-    GridTools::volume(dof_handler.get_triangulation(), mapping);
+    mapping_collection.size() == 1 ?
+      GridTools::volume(dof_handler.get_triangulation(),
+                        mapping_collection[0]) :
+      Utilities::MPI::sum(volume, mpi_communicator);
   double average_pressure       = pressure_integral / global_volume;
   double average_exact_pressure = exact_pressure_integral / global_volume;
 
@@ -1294,7 +1417,7 @@ calculate_L2_error(const DoFHandler<dim> &dof_handler,
     {
       if (cell->is_locally_owned())
         {
-          fe_values.reinit(cell);
+          const FEValues<dim> &fe_values = reinit(cell);
           fe_values[velocities].get_function_values(evaluation_point,
                                                     local_velocity_values);
           fe_values[pressure].get_function_values(evaluation_point,
@@ -1384,6 +1507,94 @@ calculate_L2_error(
   const Function<3>                                *l_exact_solution,
   const Quadrature<3>                              &quadrature_formula,
   const Mapping<3>                                 &mapping);
+#endif
+
+// hp versions of calculate_forces() and calculate_L2_error()
+template std::vector<std::map<types::boundary_id, Tensor<1, 2>>>
+calculate_forces<2, GlobalVectorType>(
+  const DoFHandler<2> &,
+  const GlobalVectorType &,
+  const PhysicalPropertiesManager &,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<2> &,
+  const std::vector<hp::QCollection<1>> &,
+  const hp::MappingCollection<2> &);
+template std::pair<double, double>
+calculate_L2_error<2, GlobalVectorType>(const DoFHandler<2> &,
+                   const GlobalVectorType &,
+                   const Function<2> *,
+                   const hp::QCollection<2> &,
+                   const hp::MappingCollection<2> &);
+template std::vector<std::map<types::boundary_id, Tensor<1, 3>>>
+calculate_forces<3, GlobalVectorType>(
+  const DoFHandler<3> &,
+  const GlobalVectorType &,
+  const PhysicalPropertiesManager &,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<3> &,
+  const std::vector<hp::QCollection<2>> &,
+  const hp::MappingCollection<3> &);
+template std::pair<double, double>
+calculate_L2_error<3, GlobalVectorType>(const DoFHandler<3> &,
+                   const GlobalVectorType &,
+                   const Function<3> *,
+                   const hp::QCollection<3> &,
+                   const hp::MappingCollection<3> &);
+template std::vector<std::map<types::boundary_id, Tensor<1, 2>>>
+calculate_forces<2, GlobalBlockVectorType>(
+  const DoFHandler<2> &,
+  const GlobalBlockVectorType &,
+  const PhysicalPropertiesManager &,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<2> &,
+  const std::vector<hp::QCollection<1>> &,
+  const hp::MappingCollection<2> &);
+template std::pair<double, double>
+calculate_L2_error<2, GlobalBlockVectorType>(const DoFHandler<2> &,
+                   const GlobalBlockVectorType &,
+                   const Function<2> *,
+                   const hp::QCollection<2> &,
+                   const hp::MappingCollection<2> &);
+template std::vector<std::map<types::boundary_id, Tensor<1, 3>>>
+calculate_forces<3, GlobalBlockVectorType>(
+  const DoFHandler<3> &,
+  const GlobalBlockVectorType &,
+  const PhysicalPropertiesManager &,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<3> &,
+  const std::vector<hp::QCollection<2>> &,
+  const hp::MappingCollection<3> &);
+template std::pair<double, double>
+calculate_L2_error<3, GlobalBlockVectorType>(const DoFHandler<3> &,
+                   const GlobalBlockVectorType &,
+                   const Function<3> *,
+                   const hp::QCollection<3> &,
+                   const hp::MappingCollection<3> &);
+#ifndef LETHE_USE_LDV
+template std::vector<std::map<types::boundary_id, Tensor<1, 2>>>
+calculate_forces<2, LinearAlgebra::distributed::Vector<double>>(
+  const DoFHandler<2> &,
+  const LinearAlgebra::distributed::Vector<double> &,
+  const PhysicalPropertiesManager &,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<2> &,
+  const std::vector<hp::QCollection<1>> &,
+  const hp::MappingCollection<2> &);
+template std::pair<double, double>
+calculate_L2_error<2, LinearAlgebra::distributed::Vector<double>>(const DoFHandler<2> &,
+                   const LinearAlgebra::distributed::Vector<double> &,
+                   const Function<2> *,
+                   const hp::QCollection<2> &,
+                   const hp::MappingCollection<2> &);
+template std::vector<std::map<types::boundary_id, Tensor<1, 3>>>
+calculate_forces<3, LinearAlgebra::distributed::Vector<double>>(
+  const DoFHandler<3> &,
+  const LinearAlgebra::distributed::Vector<double> &,
+  const PhysicalPropertiesManager &,
+  const BoundaryConditions::FluidDynamicsBoundaryConditions<3> &,
+  const std::vector<hp::QCollection<2>> &,
+  const hp::MappingCollection<3> &);
+template std::pair<double, double>
+calculate_L2_error<3, LinearAlgebra::distributed::Vector<double>>(const DoFHandler<3> &,
+                   const LinearAlgebra::distributed::Vector<double> &,
+                   const Function<3> *,
+                   const hp::QCollection<3> &,
+                   const hp::MappingCollection<3> &);
 #endif
 
 template <int dim, typename VectorType>

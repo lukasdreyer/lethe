@@ -19,6 +19,11 @@
 
 #include <deal.II/fe/fe_system.h>
 
+#include <deal.II/hp/fe_collection.h>
+#include <deal.II/hp/fe_values.h>
+#include <deal.II/hp/mapping_collection.h>
+#include <deal.II/hp/q_collection.h>
+
 #include <deal.II/matrix_free/fe_point_evaluation.h>
 
 #include <deal.II/particles/particle_handler.h>
@@ -103,6 +108,42 @@ public:
    * @param sd The scratch data to be copied
    */
   NavierStokesScratchData(const NavierStokesScratchData<dim> &sd);
+
+  /**
+   * @brief Constructor for meshes that mix cell types (hybrid meshes): the
+   * finite element, quadrature and mapping of each cell type, in hp
+   * collections indexed by the active FE index of a cell.
+   *
+   * The number of quadrature points and degrees of freedom (n_q_points,
+   * n_dofs) then depend on the cell: reinit() sets them, and reallocates the
+   * members, whenever the type of the cell changes.
+   *
+   * @param fe_collection The FESystem of each cell type
+   *
+   * @param quadrature_collection The cell quadrature of each cell type
+   *
+   * @param mapping_collection The mapping of each cell type
+   *
+   * @param face_quadrature_collections For each cell type, one face
+   * quadrature for all faces, or one per face (wedges and pyramids)
+   */
+  NavierStokesScratchData(
+    const std::shared_ptr<SimulationControl>    &simulation_control,
+    const PhysicalPropertiesManager             &properties_manager,
+    const hp::FECollection<dim>                 &fe_collection,
+    const hp::QCollection<dim>                  &quadrature_collection,
+    const hp::MappingCollection<dim>            &mapping_collection,
+    const std::vector<hp::QCollection<dim - 1>> &face_quadrature_collections);
+
+  /**
+   * @brief The FEValues object of the present cell (the one of its cell type),
+   * valid after reinit().
+   */
+  const FEValues<dim> &
+  get_present_fe_values() const
+  {
+    return hp_fe_values.get_present_fe_values();
+  }
 
   /**
    * @brief Allocates the memory for the scratch.
@@ -783,8 +824,18 @@ public:
   std::vector<double> surface_tension;
   std::vector<double> surface_tension_gradient;
 
-  // FEValues for the Navier-Stokes problem
-  FEValues<dim>              fe_values;
+  // The finite elements, quadratures and mappings of the Navier-Stokes
+  // problem, one entry per cell type (a single entry unless the mesh is
+  // hybrid). The hp::FEValues objects below refer to them.
+  hp::FECollection<dim>                 fe_collection;
+  hp::QCollection<dim>                  quadrature_collection;
+  hp::MappingCollection<dim>            mapping_collection;
+  std::vector<hp::QCollection<dim - 1>> face_quadrature_collections;
+
+  // FEValues for the Navier-Stokes problem. After reinit(), the FEValues
+  // object of the present cell is hp_fe_values.get_present_fe_values().
+  hp::FEValues<dim> hp_fe_values;
+  // Number of degrees of freedom and quadrature points of the present cell
   unsigned int               n_dofs;
   unsigned int               n_q_points;
   double                     cell_size;
@@ -965,11 +1016,18 @@ public:
   // If a rheological model is being used for a non-Newtonian flow
   bool gather_hessian;
 
-  FEFaceValues<dim> fe_face_values;
+  // FEFaceValues for the Navier-Stokes problem. After reinit(), the
+  // FEFaceValues object of the last boundary face of the present cell is
+  // hp_fe_face_values.get_present_fe_values().
+  hp::FEFaceValues<dim> hp_fe_face_values;
 
   unsigned int n_faces;
+  // Largest number of quadrature points over the faces of the present cell
   unsigned int n_faces_q_points;
-  unsigned int face_n_dofs;
+  // Number of quadrature points on each face of the present cell (differs
+  // between the triangular and quadrilateral faces of wedges and pyramids)
+  std::vector<unsigned int> face_n_q_points;
+  unsigned int              face_n_dofs;
 
   // If boundary cell indicator
   std::vector<bool>         is_boundary_face;

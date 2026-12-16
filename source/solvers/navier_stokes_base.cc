@@ -22,11 +22,15 @@
 
 #include <deal.II/dofs/dof_renumbering.h>
 
+#include <deal.II/fe/fe_pyramid_p.h>
 #include <deal.II/fe/fe_q.h>
 #include <deal.II/fe/fe_q_bubbles.h>
 #include <deal.II/fe/fe_simplex_p.h>
+#include <deal.II/fe/fe_wedge_p.h>
 
 #include <deal.II/grid/tria_iterator.h>
+
+#include <deal.II/hp/fe_values.h>
 
 #include <deal.II/numerics/data_out.h>
 #include <deal.II/numerics/data_out_faces.h>
@@ -68,7 +72,149 @@ NavierStokesBase<dim, VectorType, DofsType>::NavierStokesBase(
   , number_quadrature_points(p_nsparam.fem_parameters.velocity_degree + 1)
   , mesh_controller(p_nsparam.mesh_adaptation.maximum_number_elements)
 {
-  if (simulation_parameters.mesh.simplex)
+  hybrid = p_nsparam.mesh.hybrid;
+  if (hybrid)
+    {
+#ifdef DEAL_II_WITH_T8CODE
+      // A mesh that mixes cell types: one finite element, mapping and
+      // quadrature per cell type, in hp collections indexed by fe_index_of().
+      // All elements are Lagrange elements with equidistant support points, so
+      // that the degrees of freedom on a face shared by two cell types
+      // coincide (for degree 1 and 2, FE_Q with its default Gauss-Lobatto
+      // points is the same element). The mapping is isoparametric on all
+      // cell types, as for simplex meshes, so that the cells on both sides of
+      // a face describe the same (possibly curved) face.
+      AssertThrow(
+        !p_nsparam.fem_parameters.enable_bubble_function_velocity &&
+          !p_nsparam.fem_parameters.enable_bubble_function_pressure,
+        ExcMessage(
+          "Bubble enrichment functions are not compatible with hybrid meshes."));
+      AssertThrow(!p_nsparam.restart_parameters.checkpoint &&
+                    !p_nsparam.restart_parameters.restart,
+                  ExcMessage("Checkpointing and restarting are not supported "
+                             "yet for hybrid meshes."));
+      AssertThrow(!p_nsparam.mortar_parameters.enable,
+                  ExcMessage(
+                    "The mortar method is not supported for hybrid meshes."));
+      AssertThrow(
+        !p_nsparam.multiphysics.heat_transfer &&
+          !p_nsparam.multiphysics.tracer && !p_nsparam.multiphysics.CLS &&
+          !p_nsparam.multiphysics.cahn_hilliard &&
+          !p_nsparam.multiphysics.electromagnetics &&
+          !p_nsparam.multiphysics.continuum_solid_dynamics &&
+          !p_nsparam.multiphysics.qmom,
+        ExcMessage("Hybrid meshes are only supported for the Navier-Stokes "
+                   "equations alone (no auxiliary physics) so far."));
+
+      // VectorTools::compute_no_normal_flux_constraints() takes a single
+      // mapping, and periodicity is not available with t8code
+      for (const auto &[id, type] : p_nsparam.boundary_conditions.type)
+        AssertThrow(
+          type != BoundaryConditions::FluidDynamicsBoundaryType::slip &&
+            type != BoundaryConditions::FluidDynamicsBoundaryType::periodic,
+          ExcMessage("Slip and periodic boundary conditions are not "
+                     "supported yet for hybrid meshes (boundary id " +
+                     std::to_string(id) + ")."));
+
+      // Postprocessing that does not have an hp version yet
+      const auto &pp = p_nsparam.post_processing;
+      AssertThrow(
+        !pp.calculate_kinetic_energy && !pp.calculate_enstrophy &&
+          !pp.calculate_pressure_power && !pp.calculate_viscous_dissipation &&
+          !pp.calculate_apparent_viscosity &&
+          !pp.calculate_average_velocities && !pp.calculate_pressure_drop &&
+          !pp.calculate_flow_rate && !p_nsparam.forces_parameters.calculate_torque &&
+          !p_nsparam.flow_control.enable_flow_control,
+        ExcMessage("On hybrid meshes, only forces, the error with respect to "
+                   "an analytical solution and the CFL number are available "
+                   "as postprocessing so far."));
+      AssertThrow(!p_nsparam.simulation_control.output_boundaries,
+                  ExcMessage("The output of the boundaries is not supported "
+                             "yet for hybrid meshes."));
+
+      const unsigned int k_u = p_nsparam.fem_parameters.velocity_degree;
+      const unsigned int k_p = p_nsparam.fem_parameters.pressure_degree;
+      const auto         fe_q = [](const unsigned int degree) {
+        return FE_Q<dim>(QIterated<1>(QTrapezoid<1>(), degree));
+      };
+
+      std::vector<ReferenceCell> reference_cells;
+      if constexpr (dim == 2)
+        reference_cells = {ReferenceCells::Quadrilateral,
+                           ReferenceCells::Triangle};
+      else
+        reference_cells = {ReferenceCells::Hexahedron,
+                           ReferenceCells::Tetrahedron,
+                           ReferenceCells::Wedge,
+                           ReferenceCells::Pyramid};
+
+      for (const ReferenceCell &reference_cell : reference_cells)
+        {
+          std::unique_ptr<FiniteElement<dim>> fe_u, fe_p;
+          if (reference_cell.is_hyper_cube())
+            {
+              fe_u = std::make_unique<FE_Q<dim>>(fe_q(k_u));
+              fe_p = std::make_unique<FE_Q<dim>>(fe_q(k_p));
+            }
+          else if (reference_cell.is_simplex())
+            {
+              fe_u = std::make_unique<FE_SimplexP<dim>>(k_u);
+              fe_p = std::make_unique<FE_SimplexP<dim>>(k_p);
+            }
+          else if (reference_cell == ReferenceCells::Wedge)
+            {
+              fe_u = std::make_unique<FE_WedgeP<dim>>(k_u);
+              fe_p = std::make_unique<FE_WedgeP<dim>>(k_p);
+            }
+          else
+            {
+              fe_u = std::make_unique<FE_PyramidP<dim>>(k_u);
+              fe_p = std::make_unique<FE_PyramidP<dim>>(k_p);
+            }
+          AssertDimension(fe_collection.size(), fe_index_of(reference_cell));
+          fe_collection.push_back(FESystem<dim>(*fe_u, dim, *fe_p, 1));
+          mapping_collection.push_back(MappingFE<dim>(*fe_u));
+          cell_quadrature_collection.push_back(
+            reference_cell.template get_gauss_type_quadrature<dim>(
+              number_quadrature_points));
+
+          // One rule for all faces if they all have the same type, otherwise
+          // (wedges and pyramids) one rule per face
+          hp::QCollection<dim - 1> face_rules;
+          bool                     same_face_types = true;
+          for (const unsigned int f : reference_cell.face_indices())
+            same_face_types =
+              same_face_types && (reference_cell.face_reference_cell(f) ==
+                                  reference_cell.face_reference_cell(0));
+          for (const unsigned int f : reference_cell.face_indices())
+            if (f == 0 || !same_face_types)
+              face_rules.push_back(
+                reference_cell.face_reference_cell(f)
+                  .template get_gauss_type_quadrature<dim - 1>(
+                    number_quadrature_points));
+          face_quadrature_collections.push_back(face_rules);
+          face_quadrature_collection.push_back(face_rules[0]);
+        }
+
+      // The objects of the hypercube, for code that does not use the
+      // collections
+      fe = std::make_shared<FESystem<dim>>(fe_q(k_u), dim, fe_q(k_p), 1);
+      mapping         = std::make_shared<MappingFE<dim>>(fe_q(k_u));
+      cell_quadrature = std::make_shared<QGauss<dim>>(number_quadrature_points);
+      face_quadrature =
+        std::make_shared<QGauss<dim - 1>>(number_quadrature_points);
+
+      triangulation =
+        std::make_shared<parallel::distributed::Triangulation<dim>>(
+          this->mpi_communicator,
+          Triangulation<dim>::limit_level_difference_at_vertices);
+      dof_handler = std::make_shared<DoFHandler<dim>>(*this->triangulation);
+#else
+      AssertThrow(false,
+                  ExcMessage("Hybrid meshes require deal.II with t8code."));
+#endif
+    }
+  else if (simulation_parameters.mesh.simplex)
     {
       // for simplex meshes
       const FE_SimplexP<dim> velocity_fe(
@@ -146,6 +292,15 @@ NavierStokesBase<dim, VectorType, DofsType>::NavierStokesBase(
               dim>::construct_multigrid_hierarchy :
             parallel::distributed::Triangulation<dim>::default_setting);
       dof_handler = std::make_shared<DoFHandler<dim>>(*this->triangulation);
+    }
+
+  if (!hybrid)
+    {
+      fe_collection              = hp::FECollection<dim>(*fe);
+      mapping_collection         = hp::MappingCollection<dim>(*mapping);
+      cell_quadrature_collection = hp::QCollection<dim>(*cell_quadrature);
+      face_quadrature_collection = hp::QCollection<dim - 1>(*face_quadrature);
+      face_quadrature_collections = {face_quadrature_collection};
     }
 
   this->pcout.set_condition(
@@ -247,6 +402,55 @@ NavierStokesBase<dim, VectorType, DofsType>::NavierStokesBase(
 }
 
 template <int dim, typename VectorType, typename DofsType>
+unsigned int
+NavierStokesBase<dim, VectorType, DofsType>::fe_index_of(
+  const ReferenceCell &reference_cell) const
+{
+  if (!hybrid)
+    return 0;
+  // Order of the hp collections built in the constructor
+  if (reference_cell.is_hyper_cube())
+    return 0;
+  if (reference_cell.is_simplex())
+    return 1;
+  if (reference_cell == ReferenceCells::Wedge)
+    return 2;
+  Assert(reference_cell == ReferenceCells::Pyramid, ExcInternalError());
+  return 3;
+}
+
+template <int dim, typename VectorType, typename DofsType>
+void
+NavierStokesBase<dim, VectorType, DofsType>::set_active_fe_indices()
+{
+  if (!hybrid)
+    return;
+  for (const auto &cell : this->dof_handler->active_cell_iterators())
+    if (cell->is_locally_owned())
+      cell->set_active_fe_index(fe_index_of(cell->reference_cell()));
+}
+
+template <int dim, typename VectorType, typename DofsType>
+double
+NavierStokesBase<dim, VectorType, DofsType>::hybrid_volume() const
+{
+  hp::FEValues<dim> hp_fe_values(mapping_collection,
+                                 fe_collection,
+                                 cell_quadrature_collection,
+                                 update_JxW_values);
+  double            volume = 0;
+  for (const auto &cell : this->dof_handler->active_cell_iterators())
+    if (cell->is_locally_owned())
+      {
+        hp_fe_values.reinit(cell);
+        for (const double JxW :
+             hp_fe_values.get_present_fe_values().get_JxW_values())
+          volume += JxW;
+      }
+  return Utilities::MPI::sum(volume, this->mpi_communicator);
+}
+
+template <int dim, typename VectorType, typename DofsType>
 void
 NavierStokesBase<dim, VectorType, DofsType>::dynamic_flow_control()
 {
@@ -312,12 +516,19 @@ NavierStokesBase<dim, VectorType, DofsType>::postprocessing_forces(
   TimerOutput::Scope t(this->computing_timer, "Calculate forces");
 
   this->forces_on_boundaries =
-    calculate_forces(*this->dof_handler,
-                     evaluation_point,
-                     simulation_parameters.physical_properties_manager,
-                     simulation_parameters.boundary_conditions,
-                     *this->face_quadrature,
-                     *this->get_mapping());
+    this->hybrid ?
+      calculate_forces(*this->dof_handler,
+                       evaluation_point,
+                       simulation_parameters.physical_properties_manager,
+                       simulation_parameters.boundary_conditions,
+                       this->face_quadrature_collections,
+                       this->mapping_collection) :
+      calculate_forces(*this->dof_handler,
+                       evaluation_point,
+                       simulation_parameters.physical_properties_manager,
+                       simulation_parameters.boundary_conditions,
+                       *this->face_quadrature,
+                       *this->get_mapping());
 
   if (simulation_parameters.forces_parameters.verbosity ==
         Parameters::Verbosity::verbose &&
@@ -598,11 +809,18 @@ NavierStokesBase<dim, VectorType, DofsType>::finish_time_step()
                            "Calculate CFL and percolate time vectors");
 
       percolate_time_vectors_fd();
-      const double CFL = calculate_CFL(*this->dof_handler,
-                                       *this->present_solution,
-                                       simulation_control->get_time_step(),
-                                       *this->cell_quadrature,
-                                       *this->get_mapping());
+      const double CFL =
+        this->hybrid ?
+          calculate_CFL(*this->dof_handler,
+                        *this->present_solution,
+                        simulation_control->get_time_step(),
+                        this->cell_quadrature_collection,
+                        this->mapping_collection) :
+          calculate_CFL(*this->dof_handler,
+                        *this->present_solution,
+                        simulation_control->get_time_step(),
+                        *this->cell_quadrature,
+                        *this->get_mapping());
       this->simulation_control->set_CFL(CFL);
     }
   if (simulation_control->get_iteration_number() != 0 &&
@@ -1028,15 +1246,28 @@ NavierStokesBase<dim, VectorType, DofsType>::refine_mesh_adaptive()
               "For the pressure variable, only the Kelly error estimator is "
               "available."));
 
-          KellyErrorEstimator<dim>::estimate(
-            *this->get_mapping(),
-            *this->dof_handler,
-            *this->face_quadrature,
-            typename std::map<types::boundary_id,
-                              const Function<dim, double> *>(),
-            locally_relevant_solution,
-            estimated_error_per_cell,
-            this->fe->component_mask(pressure));
+          if (this->hybrid)
+            // Each side of a face integrates with the face rule of its own
+            // cell type
+            KellyErrorEstimator<dim>::estimate(
+              this->mapping_collection,
+              *this->dof_handler,
+              this->face_quadrature_collections,
+              typename std::map<types::boundary_id,
+                                const Function<dim, double> *>(),
+              locally_relevant_solution,
+              estimated_error_per_cell,
+              this->fe->component_mask(pressure));
+          else
+            KellyErrorEstimator<dim>::estimate(
+              *this->get_mapping(),
+              *this->dof_handler,
+              *this->face_quadrature,
+              typename std::map<types::boundary_id,
+                                const Function<dim, double> *>(),
+              locally_relevant_solution,
+              estimated_error_per_cell,
+              this->fe->component_mask(pressure));
         }
       else if (ivar.first == Variable::velocity)
         {
@@ -1047,15 +1278,28 @@ NavierStokesBase<dim, VectorType, DofsType>::refine_mesh_adaptive()
               "For the velocity variable, only the Kelly error estimator is "
               "available."));
 
-          KellyErrorEstimator<dim>::estimate(
-            *this->get_mapping(),
-            *this->dof_handler,
-            *this->face_quadrature,
-            typename std::map<types::boundary_id,
-                              const Function<dim, double> *>(),
-            locally_relevant_solution,
-            estimated_error_per_cell,
-            this->fe->component_mask(velocity));
+          if (this->hybrid)
+            // Each side of a face integrates with the face rule of its own
+            // cell type
+            KellyErrorEstimator<dim>::estimate(
+              this->mapping_collection,
+              *this->dof_handler,
+              this->face_quadrature_collections,
+              typename std::map<types::boundary_id,
+                                const Function<dim, double> *>(),
+              locally_relevant_solution,
+              estimated_error_per_cell,
+              this->fe->component_mask(velocity));
+          else
+            KellyErrorEstimator<dim>::estimate(
+              *this->get_mapping(),
+              *this->dof_handler,
+              *this->face_quadrature,
+              typename std::map<types::boundary_id,
+                                const Function<dim, double> *>(),
+              locally_relevant_solution,
+              estimated_error_per_cell,
+              this->fe->component_mask(velocity));
         }
       else
         {
@@ -1690,11 +1934,16 @@ NavierStokesBase<dim, VectorType, DofsType>::postprocess_fd(bool firstIter)
           present_solution.update_ghost_values();
 
           const std::pair<double, double> errors =
-            calculate_L2_error(*dof_handler,
-                               present_solution,
-                               exact_solution,
-                               *this->cell_quadrature,
-                               *this->get_mapping());
+            this->hybrid ? calculate_L2_error(*dof_handler,
+                                              present_solution,
+                                              exact_solution,
+                                              this->cell_quadrature_collection,
+                                              this->mapping_collection) :
+                           calculate_L2_error(*dof_handler,
+                                              present_solution,
+                                              exact_solution,
+                                              *this->cell_quadrature,
+                                              *this->get_mapping());
           const double error_velocity = errors.first;
           const double error_pressure = errors.second;
 
@@ -1780,12 +2029,12 @@ NavierStokesBase<dim, VectorType, DofsType>::set_nodal_values()
 {
   const FEValuesExtractors::Vector velocities(0);
   const FEValuesExtractors::Scalar pressure(dim);
-  VectorTools::interpolate(*this->get_mapping(),
+  VectorTools::interpolate(this->get_mapping_collection(),
                            *this->dof_handler,
                            this->simulation_parameters.initial_condition->uvwp,
                            this->newton_update,
                            this->fe->component_mask(velocities));
-  VectorTools::interpolate(*this->get_mapping(),
+  VectorTools::interpolate(this->get_mapping_collection(),
                            *this->dof_handler,
                            this->simulation_parameters.initial_condition->uvwp,
                            this->newton_update,
@@ -1804,13 +2053,13 @@ NavierStokesBase<dim, VectorType, DofsType>::set_nodal_values()
           const FEValuesExtractors::Vector velocities(0);
           const FEValuesExtractors::Scalar pressure(dim);
           VectorTools::interpolate(
-            *this->get_mapping(),
+            this->get_mapping_collection(),
             *this->dof_handler,
             this->simulation_parameters.initial_condition->uvwp,
             this->newton_update,
             this->fe->component_mask(velocities));
           VectorTools::interpolate(
-            *this->get_mapping(),
+            this->get_mapping_collection(),
             *this->dof_handler,
             this->simulation_parameters.initial_condition->uvwp,
             this->newton_update,
@@ -1868,7 +2117,7 @@ NavierStokesBase<dim, VectorType, DofsType>::define_non_zero_constraints()
       if (type == BoundaryConditions::FluidDynamicsBoundaryType::noslip)
         {
           VectorTools::interpolate_boundary_values(
-            *this->get_mapping(),
+            this->get_mapping_collection(),
             *this->dof_handler,
             id,
             dealii::Functions::ZeroFunction<dim>(dim + 1),
@@ -1899,7 +2148,7 @@ NavierStokesBase<dim, VectorType, DofsType>::define_non_zero_constraints()
             .navier_stokes_functions.at(id)
             ->w.set_time(time);
           VectorTools::interpolate_boundary_values(
-            *this->get_mapping(),
+            this->get_mapping_collection(),
             *this->dof_handler,
             id,
             FluidDynamicsVelocityFunctionDefined<dim>(
@@ -1981,7 +2230,7 @@ NavierStokesBase<dim, VectorType, DofsType>::define_zero_constraints()
           type == BoundaryConditions::FluidDynamicsBoundaryType::function)
         {
           VectorTools::interpolate_boundary_values(
-            *this->get_mapping(),
+            this->get_mapping_collection(),
             *this->dof_handler,
             id,
             dealii::Functions::ZeroFunction<dim>(dim + 1),
@@ -2872,9 +3121,14 @@ NavierStokesBase<dim, VectorType, DofsType>::write_output_results(
 
 
   // Build the patches and write the output
-  data_out.build_patches(*this->get_mapping(),
-                         subdivision,
-                         DataOut<dim>::curved_inner_cells);
+  if (this->hybrid)
+    data_out.build_patches(this->mapping_collection,
+                           subdivision,
+                           DataOut<dim>::curved_inner_cells);
+  else
+    data_out.build_patches(*this->get_mapping(),
+                           subdivision,
+                           DataOut<dim>::curved_inner_cells);
 
   write_vtu_and_pvd<dim>(this->pvdhandler,
                          data_out,

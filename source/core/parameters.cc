@@ -3261,6 +3261,16 @@ namespace Parameters
         "Indicates that the mesh used is a mesh made of only simplex elements.");
 
       prm.declare_entry(
+        "hybrid",
+        Patterns::Tools::Convert<bool>::to_string(defaults.hybrid),
+        Patterns::Bool(),
+        "Indicates that the mesh may mix cell types: quadrilaterals and "
+        "triangles in 2D; hexahedra, tetrahedra, wedges and pyramids in 3D. "
+        "Each cell type gets its own finite element, mapping and quadrature "
+        "(hp collections). Implies 'simplex = true'. Requires deal.II with "
+        "t8code.");
+
+      prm.declare_entry(
         "check diamond cells",
         Patterns::Tools::Convert<bool>::to_string(
           defaults.check_for_diamond_cells),
@@ -3339,7 +3349,10 @@ namespace Parameters
       grid_arguments = prm.get("grid arguments");
 
       refine_until_target_size = prm.get_bool("enable target size");
-      simplex                  = prm.get_bool("simplex");
+      hybrid                   = prm.get_bool("hybrid");
+      // A hybrid mesh takes the code paths of simplex meshes (triangulation,
+      // mesh reading); only the finite element setup differs.
+      simplex = prm.get_bool("simplex") || hybrid;
       check_for_diamond_cells  = prm.get_bool("check diamond cells");
       expand_particle_wall_contact_search =
         prm.get_bool("expand particle-wall contact search");
